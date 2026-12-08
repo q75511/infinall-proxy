@@ -17,3 +17,6 @@ server.log.*
 Thumbs.db
 .idea/
 .vscode/
+
+# one-off publish helper (takes a token on the command line)
+publish.py
