@@ -173,3 +173,7 @@ exists.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Friendly links
+
+本项目认可并支持 [LINUX DO 社区](https://linux.do) 的开源分享精神，感谢社区为开发者提供的技术交流平台。
