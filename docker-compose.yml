@@ -1,0 +1,15 @@
+services:
+  infinall-proxy:
+    build: .
+    image: infinall-proxy:latest
+    container_name: infinall-proxy
+    restart: unless-stopped
+    ports:
+      - "8890:8890"
+    environment:
+      PORT: "8890"
+      DATA_DIR: "/data"
+      # Set this. An empty value disables admin login.
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:?set ADMIN_PASSWORD}"
+    volumes:
+      - ./data:/data

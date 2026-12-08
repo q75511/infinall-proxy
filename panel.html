@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Infinall Proxy — 控制台</title>
+<style>
+:root{
+  --bg:#0b0e14;--bg2:#11151f;--card:#161b27;--card2:#1c2231;--line:#262d3f;
+  --tx:#e6e9f0;--tx2:#8b93a7;--acc:#6c8cff;--acc2:#8fa4ff;--ok:#3ecf8e;--warn:#ffb454;--err:#ff5c5c;
+  --mono:'SF Mono',Consolas,'Cascadia Code',monospace;
+}
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:var(--bg);color:var(--tx);font:14px/1.6 -apple-system,'Segoe UI','Microsoft YaHei',sans-serif;display:flex;min-height:100vh}
+/* ── sidebar ── */
+.side{width:220px;background:var(--bg2);border-right:1px solid var(--line);padding:20px 0;position:fixed;top:0;bottom:0;left:0;display:flex;flex-direction:column}
+.logo{padding:0 20px 20px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:10px}
+.logo .ic{width:34px;height:34px;border-radius:9px;background:linear-gradient(135deg,var(--acc),#a45cff);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:16px;color:#fff}
+.logo b{font-size:15px}.logo small{display:block;color:var(--tx2);font-size:11px}
+.nav{padding:14px 10px;flex:1}
+.nav a{display:flex;align-items:center;gap:10px;padding:10px 14px;border-radius:9px;color:var(--tx2);text-decoration:none;font-size:13.5px;margin-bottom:2px;cursor:pointer;transition:.15s}
+.nav a:hover{background:var(--card);color:var(--tx)}
+.nav a.on{background:linear-gradient(90deg,rgba(108,140,255,.18),transparent);color:var(--acc2);font-weight:600}
+.nav a .ico{width:18px;text-align:center}
+.foot{padding:14px 20px;border-top:1px solid var(--line);font-size:11px;color:var(--tx2)}
+/* ── main ── */
+.main{margin-left:220px;flex:1;padding:26px 32px;max-width:1200px}
+h1{font-size:20px;margin-bottom:4px}
+.sub{color:var(--tx2);font-size:12.5px;margin-bottom:22px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:14px;margin-bottom:22px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.card .k{color:var(--tx2);font-size:12px;margin-bottom:6px}
+.card .v{font-size:24px;font-weight:700;font-family:var(--mono)}
+.card .v small{font-size:13px;color:var(--tx2);font-weight:400}
+.card .d{font-size:11px;color:var(--tx2);margin-top:4px}
+.ok-t{color:var(--ok)}.warn-t{color:var(--warn)}.err-t{color:var(--err)}.acc-t{color:var(--acc2)}
+table{width:100%;border-collapse:collapse;background:var(--card);border-radius:12px;overflow:hidden;border:1px solid var(--line)}
+th{background:var(--card2);text-align:left;padding:10px 14px;font-size:12px;color:var(--tx2);font-weight:600;text-transform:uppercase;letter-spacing:.4px}
+td{padding:11px 14px;border-top:1px solid var(--line);font-size:13px}
+td code{font-family:var(--mono);font-size:12px;color:var(--acc2);background:rgba(108,140,255,.1);padding:2px 7px;border-radius:5px}
+tr:hover td{background:rgba(255,255,255,.02)}
+.pill{display:inline-block;padding:2px 10px;border-radius:20px;font-size:11px;font-weight:600}
+.pill.ok{background:rgba(62,207,142,.15);color:var(--ok)}
+.pill.warn{background:rgba(255,180,84,.15);color:var(--warn)}
+.pill.err{background:rgba(255,92,92,.15);color:var(--err)}
+.pill.free{background:rgba(108,140,255,.15);color:var(--acc2)}
+.pill.pro{background:rgba(164,92,255,.15);color:#c9a0ff}
+.btn{display:inline-flex;align-items:center;gap:6px;background:var(--acc);color:#fff;border:none;border-radius:8px;padding:8px 16px;font-size:13px;font-weight:600;cursor:pointer;transition:.15s}
+.btn:hover{background:var(--acc2)}
+.btn.ghost{background:transparent;border:1px solid var(--line);color:var(--tx2)}
+.btn.ghost:hover{border-color:var(--acc);color:var(--acc2)}
+.btn.sm{padding:4px 10px;font-size:12px;border-radius:6px}
+.btn.danger{background:rgba(255,92,92,.15);color:var(--err)}
+.btn.danger:hover{background:rgba(255,92,92,.3)}
+.input,select,textarea{background:var(--bg2);border:1px solid var(--line);border-radius:8px;padding:9px 12px;color:var(--tx);font-size:13px;outline:none;font-family:inherit}
+.input:focus,textarea:focus{border-color:var(--acc)}
+textarea{width:100%;min-height:90px;resize:vertical;font-family:var(--mono);font-size:12px}
+.row{display:flex;gap:10px;align-items:center;margin-bottom:14px;flex-wrap:wrap}
+.page{display:none}.page.on{display:block}
+.toast{position:fixed;top:20px;right:20px;background:var(--card2);border:1px solid var(--line);border-left:3px solid var(--acc);border-radius:10px;padding:12px 18px;font-size:13px;z-index:99;animation:slide .3s;box-shadow:0 8px 30px rgba(0,0,0,.4)}
+.toast.ok{border-left-color:var(--ok)}.toast.err{border-left-color:var(--err)}
+@keyframes slide{from{transform:translateX(30px);opacity:0}}
+.log-box{background:#0a0d13;border:1px solid var(--line);border-radius:12px;padding:14px;font-family:var(--mono);font-size:11.5px;max-height:560px;overflow:auto;line-height:1.8}
+.log-box .l{white-space:pre-wrap;word-break:break-all}
+.log-box .l.info{color:#9aa5c0}.log-box .l.warn{color:var(--warn)}.log-box .l.error{color:var(--err)}
+.video-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}
+.vid{background:var(--card);border:1px solid var(--line);border-radius:12px;overflow:hidden}
+.vid .thumb{height:140px;background:var(--bg2);display:flex;align-items:center;justify-content:center;color:var(--tx2);font-size:12px}
+.vid .meta{padding:12px 14px}
+.vid .meta .p{font-size:12px;color:var(--tx2);overflow:hidden;text-overflow:ellipsis;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;margin-bottom:8px}
+.vid video{width:100%;height:140px;object-fit:cover;background:#000}
+.doc{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:20px 24px;margin-bottom:16px}
+.doc h3{font-size:15px;margin-bottom:10px;color:var(--acc2)}
+.doc pre{background:#0a0d13;border:1px solid var(--line);border-radius:9px;padding:14px;font-family:var(--mono);font-size:12px;overflow:auto;line-height:1.7;color:#b9c4dd}
+.doc .ep{font-family:var(--mono);font-size:12.5px;background:rgba(108,140,255,.1);padding:3px 10px;border-radius:6px;color:var(--acc2);margin-right:8px}
+.doc p{color:var(--tx2);font-size:13px;margin:8px 0}
+table.doc-t td:first-child{font-family:var(--mono);font-size:12px;color:var(--acc2);white-space:nowrap}
+.empty{text-align:center;color:var(--tx2);padding:50px 0;font-size:13px}
+.bar{height:6px;background:var(--bg2);border-radius:3px;overflow:hidden;margin-top:6px}
+.bar i{display:block;height:100%;background:linear-gradient(90deg,var(--acc),#a45cff);border-radius:3px;transition:width .4s}
+.mono{font-family:var(--mono);font-size:12px}
+.switch{position:relative;width:36px;height:20px;display:inline-block}
+.switch input{opacity:0;width:0;height:0}
+.switch i{position:absolute;inset:0;background:var(--line);border-radius:20px;cursor:pointer;transition:.2s}
+.switch i:before{content:'';position:absolute;width:14px;height:14px;border-radius:50%;background:#fff;top:3px;left:3px;transition:.2s}
+.switch input:checked+i{background:var(--acc)}
+.switch input:checked+i:before{transform:translateX(16px)}
+</style>
+</head>
+<body>
+<nav class="side">
+  <div class="logo"><div class="ic">∞</div><div><b>Infinall Proxy</b><small>协议反代控制台</small></div></div>
+  <div class="nav" id="nav">
+    <a data-p="overview" class="on"><span class="ico">◈</span>概览</a>
+    <a data-p="pool"><span class="ico">◉</span>号池</a>
+    <a data-p="keys"><span class="ico">⚿</span>密钥</a>
+    <a data-p="videos"><span class="ico">▶</span>视频库</a>
+    <a data-p="logs"><span class="ico">≣</span>日志</a>
+    <a data-p="calllogs"><span class="ico">⏱</span>调用日志</a>
+    <a data-p="settings"><span class="ico">⚙</span>设置</a>
+    <a data-p="docs"><span class="ico">❯</span>API 文档</a>
+  </div>
+  <div class="foot">v2.0 · Go + Docker<br>upstream: api.infinall.ai</div>
+</nav>
+<main class="main">
+
+<!-- ══ 概览 ══ -->
+<section class="page on" id="p-overview">
+  <h1>概览</h1><div class="sub">服务运行状态与核心指标</div>
+  <div class="cards" id="ov-cards"></div>
+  <div style="display:grid;grid-template-columns:1fr 1fr;gap:14px">
+    <div class="doc"><h3>账号健康</h3><div id="ov-accounts"></div></div>
+    <div class="doc"><h3>最近生成</h3><div id="ov-videos"></div></div>
+  </div>
+</section>
+
+<!-- ══ 号池 ══ -->
+<section class="page" id="p-pool">
+  <h1>号池</h1><div class="sub">账号状态：idle 空闲可分发 / busy 调用中不分发。加权轮询：久未分配的账号优先</div>
+  <div class="doc">
+    <h3>添加账号（refresh_token）</h3>
+    <p>在浏览器登录 <code>app.infinall.ai</code> → DevTools → Application → Cookies → <code>api.infinall.ai</code> → 复制 <b>refresh_token</b>。每个账号同一时刻只服务一个请求，空闲账号才会被分发。</p>
+    <div class="row"><textarea id="acc-rt" placeholder="refresh_token 的值，或直接粘贴 refresh_token=xxx 整段"></textarea></div>
+    <div class="row"><input class="input" id="acc-note" placeholder="备注名（可选，如 主号）" style="width:200px">
+      <button class="btn" onclick="addAccount()">＋ 添加账号</button><span class="sub" id="acc-add-status"></span></div>
+  </div>
+  <table><thead><tr><th>邮箱</th><th>名称</th><th>计划</th><th>余额</th><th>状态</th><th>分配次数</th><th>最近分配</th><th>最近续期</th><th>操作</th></tr></thead><tbody id="pool-rows"></tbody></table>
+</section>
+
+<!-- ══ 密钥 ══ -->
+<section class="page" id="p-keys">
+  <h1>API 密钥</h1><div class="sub">调用方鉴权 — Bearer token</div>
+  <div class="row"><input class="input" id="key-name" placeholder="密钥名称（如 my-app）" style="width:240px"><button class="btn" onclick="addKey()">＋ 生成密钥</button></div>
+  <table><thead><tr><th>名称</th><th>密钥</th><th>调用次数</th><th>状态</th><th>创建时间</th><th>操作</th></tr></thead><tbody id="key-rows"></tbody></table>
+</section>
+
+<!-- ══ 视频库 ══ -->
+<section class="page" id="p-videos">
+  <h1>视频库</h1><div class="sub">生成任务与成品 — 点击卡片播放</div>
+  <div class="video-grid" id="video-grid"></div>
+</section>
+
+<!-- ══ 日志 ══ -->
+<section class="page" id="p-logs">
+  <h1>日志</h1><div class="sub">系统级 JSON 日志 — 自动刷新</div>
+  <div class="row"><button class="btn ghost sm" onclick="loadLogs()">⟳ 刷新</button><label style="font-size:12px;color:var(--tx2)"><input type="checkbox" id="log-auto" checked> 自动</label></div>
+  <div class="log-box" id="log-box"></div>
+</section>
+
+<!-- ══ 调用日志 ══ -->
+<section class="page" id="p-calllogs">
+  <h1>调用日志</h1><div class="sub">每次 API 调用的完整记录 — 每 5 秒自动刷新</div>
+  <div class="row">
+    <button class="btn ghost sm" onclick="loadCallLogs()">⟳ 刷新</button>
+    <label style="font-size:12px;color:var(--tx2)"><input type="checkbox" id="cl-auto" checked> 5s 自动刷新</label>
+    <span style="font-size:12px;color:var(--tx2)">共 <b id="cl-count">0</b> 条（最近 300）</span>
+  </div>
+  <div style="overflow:auto;max-height:640px">
+  <table><thead><tr>
+    <th>调用ID</th><th>简述</th><th>账号</th><th>耗时</th><th>阶段</th><th>模型</th><th>状态</th>
+    <th>调用地址</th><th>Key</th><th>请求内容</th><th>开始时间</th><th>更新时间</th><th>记录时间</th>
+  </tr></thead><tbody id="cl-rows"></tbody></table></div>
+</section>
+
+<!-- ══ 设置 ══ -->
+<section class="page" id="p-settings">
+  <h1>设置</h1><div class="sub">服务参数</div>
+  <div class="doc">
+    <h3>默认参数</h3>
+    <div class="row"><span style="width:130px;color:var(--tx2)">默认模型</span>
+      <select id="st-model" style="width:280px"></select></div>
+    <div class="row"><span style="width:130px;color:var(--tx2)">负载均衡</span>
+      <label class="switch"><input type="checkbox" id="st-rr" checked onchange=""><i></i></label>
+      <span class="sub">多账号随机分发</span></div>
+    <div class="row"><button class="btn" onclick="saveSettings()">保存</button></div>
+  </div>
+  <div class="doc">
+    <h3>视频存储与清理</h3>
+    <div class="row">
+      <span style="width:180px;color:var(--tx2)">视频保留天数</span>
+      <input class="input" id="st-retention" type="number" min="1" style="width:90px">
+      <span class="sub">服务器本地视频超过该天数自动删除（0 = 永久保留，可能撑爆磁盘）</span>
+    </div>
+    <h3>账号巡检</h3>
+    <div class="row">
+      <span style="width:180px;color:var(--tx2)">自动巡检</span>
+      <label class="switch"><input type="checkbox" id="st-inspect"><i></i></label>
+      <span class="sub">定期验活所有账号（续期 token + 刷余额，失效自动标记）</span>
+    </div>
+    <div class="row">
+      <span style="width:180px;color:var(--tx2)">巡检间隔（分钟）</span>
+      <input class="input" id="st-inspect-min" type="number" min="1" style="width:90px">
+    </div>
+    <div class="row"><button class="btn" onclick="saveSettings()">保存全部设置</button></div>
+  </div>
+  <div class="doc">
+    <h3>管理密码</h3>
+    <p>面板访问密钥（当前通过 <code>?admin=</code> 或 Authorization 头传入）。部署时用环境变量 <code>ADMIN_PASSWORD</code> 覆盖。</p>
+  </div>
+</section>
+
+<!-- ══ API 文档 ══ -->
+<section class="page" id="p-docs">
+  <h1>API 文档</h1><div class="sub">OpenAI 兼容 + 视频生成全参数</div>
+  <div class="doc">
+    <h3>鉴权</h3>
+    <pre>Authorization: Bearer sk-infinall-...</pre>
+    <p>密钥在「密钥」页生成。</p>
+  </div>
+  <div class="doc">
+    <h3><span class="ep">GET /v1/models</span>模型列表</h3>
+    <p>返回全部 chat + video 模型及能力参数。</p>
+    <pre>curl -H "Authorization: Bearer $KEY" https://HOST/v1/models</pre>
+  </div>
+  <div class="doc">
+    <h3><span class="ep">POST /v1/chat/completions</span>对话（OpenAI 兼容）</h3>
+    <pre>{
+  "model": "claude-sonnet-5.5",       // 或 gpt-6.2-astra / glm-5.3 / kimi-k3.1-pro ...
+  "messages": [{"role":"user","content":"你好"}],
+  "stream": false                      // true = SSE
+}</pre>
+  </div>
+  <div class="doc">
+    <h3><span class="ep">POST /v1/video/generations</span>视频生成</h3>
+    <table class="doc-t"><thead><tr><th>参数</th><th>说明</th></tr></thead><tbody>
+      <tr><td>prompt *</td><td>视频描述</td></tr>
+      <tr><td>model</td><td>模型 id，默认 minimax-h3-max-turbo。完整列表见 /v1/models（type=video）</td></tr>
+      <tr><td>durationSec</td><td>1–180（单 clip 上限随模型，H3 系 1–15s，超出自动拼接）</td></tr>
+      <tr><td>quality</td><td>原生 480P / 768P / 1080P；导出档 720p / 1080p / 2k / 4k（本地放大）</td></tr>
+      <tr><td>ratio</td><td>16:9 / 9:16 / 1:1</td></tr>
+      <tr><td>fps</td><td>24 / 30 / 60</td></tr>
+      <tr><td>variantCount</td><td>1–4 个变体</td></tr>
+      <tr><td>imageUrl</td><td>图生视频（首帧参考图 URL）</td></tr>
+      <tr><td>planningEnabled</td><td>true = AI 编排分镜（多场景），false = 直出</td></tr>
+    </tbody></table>
+    <pre>curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
+  -d '{"prompt":"一只橘猫跳上窗台，阳光，电影感","model":"minimax-h3-max-turbo",
+       "durationSec":15,"quality":"1080p","ratio":"16:9","fps":30}' \
+  https://HOST/v1/video/generations
+
+# → {"id":"vid_...","status":"running",...}
+# 轮询: GET /v1/video/{id}  → status=completed 时 video_url 可用（S3 签名，1h 有效）</pre>
+  </div>
+  <div class="doc">
+    <h3><span class="ep">GET /v1/video/{id}</span>查询任务</h3>
+    <p>status: running → completed / failed / timeout。video_url 为预签名下载地址。</p>
+  </div>
+  <div class="doc">
+    <h3><span class="ep">GET /v1/videos</span>任务列表</h3>
+    <p>全部生成任务概要。</p>
+  </div>
+</section>
+</main>
+
+<script>
+// The admin token is never embedded in the HTML: this page is served without
+// credentials, so anything baked in would be public. It comes from localStorage
+// or a single prompt, and api() re-asks once if the server rejects it.
+let ADMIN = localStorage.getItem("ip_admin") || "";
+function saveAdmin(t) { ADMIN = t; localStorage.setItem("ip_admin", t); }
+if (!ADMIN) {
+  const t = prompt("请输入管理密码");
+  if (t) saveAdmin(t);
+}
+const H = () => ({ "Authorization": "Bearer " + ADMIN, "Content-Type": "application/json" });
+
+let MEDIA_TOKEN = "";
+let reauthing = false;
+
+async function api(p, opt) {
+  const r = await fetch(p, { headers: H(), ...(opt || {}) });
+  if (r.status === 403 && !reauthing) {
+    reauthing = true;
+    const t = prompt("管理密码无效，请重新输入");
+    reauthing = false;
+    if (t && t !== ADMIN) { saveAdmin(t); return api(p, opt); }
+  }
+  return r.json();
+}
+function toast(msg, cls) {
+  const d = document.createElement("div");
+  d.className = "toast " + (cls || "");
+  d.textContent = msg;
+  document.body.appendChild(d);
+  setTimeout(() => d.remove(), 3200);
+}
+// nav
+document.getElementById("nav").addEventListener("click", (e) => {
+  const a = e.target.closest("a"); if (!a) return;
+  document.querySelectorAll(".nav a").forEach((x) => x.classList.remove("on"));
+  document.querySelectorAll(".page").forEach((x) => x.classList.remove("on"));
+  a.classList.add("on");
+  document.getElementById("p-" + a.dataset.p).classList.add("on");
+  if (a.dataset.p === "overview") loadOverview();
+  if (a.dataset.p === "pool") loadPool();
+  if (a.dataset.p === "keys") loadKeys();
+  if (a.dataset.p === "videos") loadVideos();
+  if (a.dataset.p === "logs") loadLogs();
+  if (a.dataset.p === "calllogs") loadCallLogs();
+  if (a.dataset.p === "settings") loadSettings();
+});
+const fmtT = (t) => t ? new Date(t).toLocaleString("zh-CN", { month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" }) : "-";
+const fmtDur = (ms) => ms >= 1000 ? (ms / 1000).toFixed(1) + "s" : ms + "ms";
+
+// ── 概览 ──
+async function loadOverview() {
+  const d = await api("/api/overview");
+  const okAcc = d.accounts.filter((a) => a.status === "active").length;
+  document.getElementById("ov-cards").innerHTML = `
+    <div class="card"><div class="k">在线账号</div><div class="v ${okAcc ? "ok-t" : "err-t"}">${okAcc}<small> / ${d.accounts.length}</small></div><div class="d">号池可用账号</div></div>
+    <div class="card"><div class="k">活跃密钥</div><div class="v acc-t">${d.keys.filter((k) => !k.disabled).length}<small> / ${d.keys.length}</small></div><div class="d">API 密钥</div></div>
+    <div class="card"><div class="k">视频任务</div><div class="v">${d.videos.total}<small> · ${d.videos.running} 运行中</small></div><div class="d">完成 ${d.videos.completed} / 失败 ${d.videos.failed}</div></div>
+    <div class="card"><div class="k">API 调用</div><div class="v">${d.stats.requests}<small> · ${d.stats.errors} 错误</small></div><div class="d">累计请求</div></div>`;
+  document.getElementById("ov-accounts").innerHTML = d.accounts.length
+    ? d.accounts.map((a) => `<div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--line)"><span>${a.email}</span><span class="pill ${a.status === "active" ? "ok" : "err"}">${a.status}</span></div>`).join("")
+    : `<div class="empty">号池为空 — 去「号池」页添加账号</div>`;
+  const recent = (await api("/api/videos")).slice(-5).reverse();
+  document.getElementById("ov-videos").innerHTML = recent.length
+    ? recent.map((v) => `<div style="display:flex;justify-content:space-between;padding:7px 0;border-bottom:1px solid var(--line)"><span class="mono" style="color:var(--tx2)">${v.id.slice(0, 14)}…</span><span>${v.status}</span></div>`).join("")
+    : `<div class="empty">暂无生成任务</div>`;
+}
+
+// ── 号池 ──
+async function loadPool() {
+  const d = await api("/api/overview");
+  document.getElementById("pool-rows").innerHTML = d.accounts.length
+    ? d.accounts.map((a) => `<tr>
+        <td>${a.email}</td><td>${a.name}</td>
+        <td><span class="pill ${a.plan === "free" ? "free" : "pro"}">${a.plan}</span></td>
+        <td class="mono">${a.credits ? a.credits.total : "-"}</td>
+        <td><span class="pill ${a.status === "idle" || a.status === "active" ? "ok" : a.status === "busy" ? "warn" : a.status === "expired" ? "err" : "warn"}">${a.status === "idle" || a.status === "active" ? "空闲" : a.status === "busy" ? "调用中" : a.status}</span></td>
+        <td class="mono">${a.assignCount ?? 0}</td>
+        <td>${a.lastAssignedAt ? fmtT(a.lastAssignedAt) : "从未"}</td>
+        <td>${fmtT(a.lastRefresh)}</td>
+        <td><button class="btn ghost sm" onclick="refreshAcc('${a.id}')">续期</button>
+            <button class="btn danger sm" onclick="delAccount('${a.id}')">删除</button></td></tr>`).join("")
+    : `<tr><td colspan="9"><div class="empty">空号池 — 在上方粘贴 refresh_token 添加账号</div></td></tr>`;
+}
+async function addAccount() {
+  const rt = document.getElementById("acc-rt").value.trim();
+  const name = document.getElementById("acc-note").value.trim();
+  if (!rt) return toast("请先粘贴 refresh_token", "err");
+  document.getElementById("acc-add-status").textContent = "验活中…";
+  const r = await api("/api/accounts", { method: "POST", body: JSON.stringify({ refreshToken: rt, name }) });
+  if (r.ok) {
+    toast("账号已加入: " + r.email + " (" + (r.credits?.total ?? "-") + " credits)", "ok");
+    document.getElementById("acc-rt").value = "";
+    document.getElementById("acc-note").value = "";
+    document.getElementById("acc-add-status").textContent = "";
+    loadPool();
+  } else { toast("失败: " + r.error, "err"); document.getElementById("acc-add-status").textContent = r.error; }
+}
+async function refreshAcc(id) { const r = await api(`/api/accounts/${id}/refresh`, { method: "POST" }); toast(r.ok ? "续期成功" : "失败: " + r.error, r.ok ? "ok" : "err"); loadPool(); }
+async function delAccount(id) { if (!confirm("确认删除该账号？")) return; await api(`/api/accounts/${id}`, { method: "DELETE" }); toast("已删除", "ok"); loadPool(); }
+
+// ── 调用日志 ──
+let clTimer = null;
+const clStatusPill = (s) => `<span class="pill ${s === "success" ? "ok" : s === "failed" ? "err" : "warn"}">${s === "success" ? "成功" : s === "failed" ? "失败" : s === "running" ? "进行中" : s}</span>`;
+async function loadCallLogs() {
+  const logs = await api("/api/call-logs");
+  document.getElementById("cl-count").textContent = logs.length;
+  document.getElementById("cl-rows").innerHTML = logs.length
+    ? logs.map((l) => `<tr>
+        <td class="mono" title="${l.callId}">${l.callId.slice(-10)}</td>
+        <td style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${l.summary}">${l.summary || "-"}</td>
+        <td class="mono" title="${l.accountEmail}">${l.accountEmail ? l.accountEmail.split("@")[0] : "-"}</td>
+        <td class="mono">${fmtDur(l.durationMs || 0)}</td>
+        <td class="mono">${l.phase || "-"}</td>
+        <td class="mono">${l.model || "-"}</td>
+        <td>${clStatusPill(l.status)}</td>
+        <td class="mono" style="font-size:11px">${l.endpoint || "-"}</td>
+        <td title="${l.apiKeyId || ""}">${l.apiKeyName || "-"}</td>
+        <td class="mono" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10px" title="${l.request || ""}">${l.request || "-"}</td>
+        <td>${fmtT(l.startedAt)}</td>
+        <td>${fmtT(l.updatedAt)}</td>
+        <td>${fmtT(l.recordedAt)}</td></tr>`).join("")
+    : `<tr><td colspan="13"><div class="empty">暂无调用记录</div></td></tr>`;
+}
+setInterval(() => { if (document.getElementById("cl-auto")?.checked && document.getElementById("p-calllogs")?.classList.contains("on")) loadCallLogs(); }, 5000);
+
+// ── 密钥 ──
+async function loadKeys() {
+  const d = await api("/api/overview");
+  document.getElementById("key-rows").innerHTML = d.keys.length
+    ? d.keys.map((k) => `<tr>
+        <td>${k.name}</td>
+        <td><code class="mono" style="cursor:pointer" onclick="navigator.clipboard.writeText('${k.key}');toast('已复制','ok')" title="点击复制">${k.key.slice(0, 22)}…${k.key.slice(-6)}</code></td>
+        <td class="mono">${k.calls}</td>
+        <td><span class="pill ${k.disabled ? "err" : "ok"}">${k.disabled ? "停用" : "启用"}</span></td>
+        <td>${fmtT(k.createdAt)}</td>
+        <td><button class="btn ghost sm" onclick="toggleKey('${k.id}')">${k.disabled ? "启用" : "停用"}</button>
+            <button class="btn danger sm" onclick="delKey('${k.id}')">删除</button></td></tr>`).join("")
+    : `<tr><td colspan="6"><div class="empty">无密钥 — 先生成一个</div></td></tr>`;
+}
+async function addKey() {
+  const name = document.getElementById("key-name").value.trim() || "unnamed";
+  const k = await api("/api/keys", { method: "POST", body: JSON.stringify({ name }) });
+  toast("已生成: " + k.key, "ok");
+  document.getElementById("key-name").value = "";
+  loadKeys();
+}
+async function toggleKey(id) { await api(`/api/keys/${id}/toggle`, { method: "POST" }); loadKeys(); }
+async function delKey(id) { if (!confirm("确认删除？")) return; await api(`/api/keys/${id}`, { method: "DELETE" }); toast("已删除", "ok"); loadKeys(); }
+
+// ── 视频库 ──
+async function ensureMediaToken() {
+  if (!MEDIA_TOKEN) {
+    const r = await api("/api/media-token");
+    if (r && r.token) MEDIA_TOKEN = r.token;
+  }
+  return MEDIA_TOKEN;
+}
+async function loadVideos() {
+  await ensureMediaToken();
+  const vids = await api("/api/videos");
+  const g = document.getElementById("video-grid");
+  g.innerHTML = vids.length ? "" : `<div class="empty" style="grid-column:1/-1">暂无视频 — 通过 API 生成</div>`;
+  for (const v of vids.slice().reverse()) {
+    const div = document.createElement("div");
+    div.className = "vid";
+    // 本地文件永远可播可下；无本地文件时显示"转存中"
+    const hasLocal = !!v.localPath;
+    const mediaEl = hasLocal
+      ? `<video src="/media/${v.id}.mp4?t=${MEDIA_TOKEN}" controls preload="metadata"></video>
+         <div style="padding:8px 14px 4px;display:flex;gap:8px">
+           <a class="btn sm" style="text-decoration:none" href="/media/${v.id}.mp4?dl=1&t=${MEDIA_TOKEN}">⬇ 下载到本地</a>
+           <span class="sub" style="align-self:center">${(v.fileSize / 1048576).toFixed(1)} MB · 已存服务器</span>
+         </div>`
+      : v.status === "completed"
+      ? `<div class="thumb" style="color:var(--warn)">⏳ 转存到服务器中…（稍后刷新）</div>`
+      : `<div class="thumb">${v.status === "running" ? "生成中 " + (v.progress || 0) + "%" : v.status}</div>
+         <div class="bar" style="margin:0 14px 10px"><i style="width:${v.progress || 0}%"></i></div>`;
+    div.innerHTML = `
+      ${mediaEl}
+      <div class="meta"><div class="p" title="${v.prompt}">${v.prompt}</div>
+        <div style="font-size:11px;color:var(--tx2)">${v.model} · ${v.params?.durationSec || "?"}s · ${v.params?.quality || "?"} · ${v.params?.ratio || ""} · ${fmtT(v.createdAt)}</div></div>`;
+    g.appendChild(div);
+  }
+}
+
+// ── 日志 ──
+let logTimer = null;
+async function loadLogs() {
+  const lines = await api("/api/logs");
+  document.getElementById("log-box").innerHTML = lines.map((l) =>
+    `<div class="l ${l.level}">${l.ts?.slice(11, 19) || ""} [${l.level}] ${l.msg}${l.extra ? " " + JSON.stringify(l.extra) : ""}</div>`).join("");
+}
+setInterval(() => { if (document.getElementById("log-auto")?.checked && document.getElementById("p-logs").classList.contains("on")) loadLogs(); }, 5000);
+
+// ── 设置 ──
+let allModels = [];
+async function loadSettings() {
+  const d = await api("/api/overview");
+  const sel = document.getElementById("st-model");
+  if (!allModels.length) {
+    const r = await fetch("/v1/models").catch(() => null);
+    if (r && r.ok) { const j = await r.json(); allModels = (j.data || []).filter((m) => m.type === "video").map((m) => m.id); }
+    else allModels = ["minimax-h3-max-turbo"];
+  }
+  sel.innerHTML = allModels.map((m) => `<option ${m === d.settings.defaultModel ? "selected" : ""}>${m}</option>`).join("");
+  document.getElementById("st-rr").checked = !!d.settings.roundRobin;
+  document.getElementById("st-retention").value = d.settings.videoRetentionDays ?? 7;
+  document.getElementById("st-inspect").checked = !!d.settings.inspectEnabled;
+  document.getElementById("st-inspect-min").value = d.settings.inspectIntervalMin ?? 30;
+}
+async function saveSettings() {
+  const r = await api("/api/settings", { method: "POST", body: JSON.stringify({
+    defaultModel: document.getElementById("st-model").value,
+    roundRobin: document.getElementById("st-rr").checked,
+    videoRetentionDays: +document.getElementById("st-retention").value,
+    inspectEnabled: document.getElementById("st-inspect").checked,
+    inspectIntervalMin: +document.getElementById("st-inspect-min").value,
+  }) });
+  toast(r.defaultModel ? "已保存" : "失败", r.defaultModel ? "ok" : "err");
+}
+
+loadOverview();
+// 概览 5s 自动刷新（账号 busy/idle 实时变化）
+setInterval(() => { if (document.getElementById("p-overview")?.classList.contains("on")) loadOverview(); }, 5000);
+</script>
+</body>
+</html>

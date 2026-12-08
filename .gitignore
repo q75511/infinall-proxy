@@ -1,0 +1,19 @@
+# build output
+/infinall-proxy
+/out/
+*.exe
+
+# runtime state — contains refresh tokens, API keys, and videos
+/data/
+*.log
+server.log.*
+
+# local env
+.env
+.env.*
+
+# editor / OS
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

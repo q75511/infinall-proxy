@@ -1,0 +1,2393 @@
+// infinall-proxy: an OpenAI-compatible gateway in front of infinall.ai.
+//
+// Routes:
+//   GET  /                          admin panel (embedded SPA)
+//   GET  /v1/models                 model list
+//   POST /v1/chat/completions       chat
+//   POST /v1/videos                 video generation (OpenAI Sora shape)
+//   GET  /v1/videos/{id}            job status
+//   GET  /v1/videos/{id}/content    video bytes
+//   GET  /media/{id}.mp4            local playback / download
+//   *    /api/...                   admin JSON API (Bearer admin token)
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"embed"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+)
+
+// config
+
+var (
+	port           = envStr("PORT", "8890")
+	dataDir        = envStr("DATA_DIR", "/data")
+	adminPassword  = envStr("ADMIN_PASSWORD", "")
+	upstreamBase   = "https://api.infinall.ai/api/v1"
+	upstreamClient = &http.Client{Timeout: 120 * time.Second}
+)
+
+func envStr(k, d string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return d
+}
+
+// log
+
+type LogEntry struct {
+	TS    string                 `json:"ts"`
+	Level string                 `json:"level"`
+	Msg   string                 `json:"msg"`
+	Extra map[string]interface{} `json:"extra,omitempty"`
+}
+
+var (
+	logMu    sync.Mutex
+	logLines []LogEntry
+	logFile  *os.File
+)
+
+const logMaxBytes = int64(32 << 20) // rotate server.log at 32 MiB
+
+var (
+	logFileBytes int64
+	logRotateMu  sync.Mutex
+)
+
+func rotateLogIfNeeded(need int64) {
+	logRotateMu.Lock()
+	defer logRotateMu.Unlock()
+	if logFile == nil {
+		return
+	}
+	if logFileBytes+need <= logMaxBytes {
+		logFileBytes += need
+		return
+	}
+	logFile.Close()
+	base := filepath.Join(dataDir, "server.log")
+	os.Rename(base, base+".1")
+	f, err := os.OpenFile(base, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644)
+	if err == nil {
+		logFile = f
+		logFileBytes = 0
+	} else {
+		logFile = nil
+	}
+}
+
+func doLog(level, msg string, extra map[string]interface{}) {
+	e := LogEntry{TS: time.Now().UTC().Format(time.RFC3339), Level: level, Msg: msg, Extra: extra}
+	s, _ := json.Marshal(e)
+	log.Println(string(s))
+	line := string(s) + "\n"
+	logMu.Lock()
+	logLines = append(logLines, e)
+	if len(logLines) > 1000 {
+		logLines = logLines[len(logLines)-1000:]
+	}
+	if logFile != nil {
+		rotateLogIfNeeded(int64(len(line)))
+		if logFile != nil {
+			logFile.WriteString(line)
+		}
+	}
+	logMu.Unlock()
+}
+
+// store
+
+type Account struct {
+	ID              string                 `json:"id"`
+	Email           string                 `json:"email"`
+	UserID          string                 `json:"userId"`
+	Plan            string                 `json:"plan"`
+	Name            string                 `json:"name"`
+	Cookies         string                 `json:"cookies"`
+	RefreshToken    string                 `json:"refreshToken"`
+	AccessToken     string                 `json:"accessToken"`
+	TokenExp        int64                  `json:"tokenExp"`
+	Status          string                 `json:"status"` // idle | busy | expired | error:xxx
+	AddedAt         int64                  `json:"addedAt"`
+	LastRefresh     int64                  `json:"lastRefresh"`
+	RefreshFailCnt  int                    `json:"refreshFailCount"`
+	Credits         map[string]interface{} `json:"credits"`
+	AuthMode        string                 `json:"authMode"`
+	// weighted scheduling
+	LastAssignedAt int64  `json:"lastAssignedAt"`
+	AssignCount    int64  `json:"assignCount"`
+	LastCallID     string `json:"lastCallId,omitempty"`
+	LastCallAt     int64  `json:"lastCallAt,omitempty"`
+}
+
+// CallLog: 14-field per-call record
+type CallLog struct {
+	CallID       string `json:"callId"`
+	StartedAt    int64  `json:"startedAt"`
+	UpdatedAt    int64  `json:"updatedAt"`
+	RecordedAt   int64  `json:"recordedAt"`
+	DurationMs   int64  `json:"durationMs"`
+	Phase        string `json:"phase"`
+	Model        string `json:"model"`
+	Status       string `json:"status"`
+	Summary      string `json:"summary"`
+	AccountID    string `json:"accountId"`
+	AccountEmail string `json:"accountEmail"`
+	APIKeyID     string `json:"apiKeyId"`
+	APIKeyName   string `json:"apiKeyName"`
+	Endpoint     string `json:"endpoint"`
+	Request      string `json:"request"`
+}
+
+var callLogsMu sync.Mutex
+var callLogs []*CallLog
+
+type APIKey struct {
+	ID        string `json:"id"`
+	Key       string `json:"key"`
+	Name      string `json:"name"`
+	CreatedAt int64  `json:"createdAt"`
+	Disabled  bool   `json:"disabled"`
+	Calls     int64  `json:"calls"`
+}
+
+type VideoJob struct {
+	ID            string                 `json:"id"`
+	ProjectID     string                 `json:"projectId"`
+	PlanID        string                 `json:"planId"`
+	RenderID      string                 `json:"renderId,omitempty"`
+	Prompt        string                 `json:"prompt"`
+	Model         string                 `json:"model"`
+	ModelUpstream string                 `json:"modelUpstream"`
+	Params        map[string]interface{} `json:"params"`
+	Status        string                 `json:"status"`
+	CreatedAt     int64                  `json:"createdAt"`
+	UpdatedAt     int64                  `json:"updatedAt"`
+	AccountID     string                 `json:"accountId"`
+	CreditsHeld   interface{}            `json:"creditsHeld,omitempty"`
+	Charged       interface{}            `json:"chargedCredits,omitempty"`
+	Progress      int                    `json:"progress"`
+	Error         string                 `json:"error,omitempty"`
+	URL           string                 `json:"url,omitempty"`
+	LocalPath     string                 `json:"localPath,omitempty"`
+	FileSize      int64                  `json:"fileSize,omitempty"`
+}
+
+type Settings struct {
+	DefaultModel string `json:"defaultModel"`
+	RoundRobin   bool   `json:"roundRobin"`
+	VideoRetentionDays int `json:"videoRetentionDays"`
+	InspectEnabled     bool `json:"inspectEnabled"`
+	InspectIntervalMin int  `json:"inspectIntervalMin"`
+}
+
+type Stats struct {
+	Requests int64 `json:"requests"`
+	Errors   int64 `json:"errors"`
+}
+
+type Store struct {
+	mu       sync.Mutex
+	Accounts []*Account `json:"accounts"`
+	Keys     []*APIKey  `json:"keys"`
+	Videos   []*VideoJob `json:"videos"`
+	Settings Settings   `json:"settings"`
+	Stats    Stats      `json:"stats"`
+	RRIndex  int        `json:"-"`
+	file     string     `json:"-"`
+}
+
+var store = &Store{Settings: Settings{DefaultModel: "minimax-h3-max-turbo", RoundRobin: true}}
+
+func (s *Store) load() {
+	s.file = filepath.Join(dataDir, "db.json")
+	os.MkdirAll(dataDir, 0755)
+	b, err := os.ReadFile(s.file)
+	if err == nil {
+		json.Unmarshal(b, s)
+	}
+	if s.Settings.DefaultModel == "" {
+		s.Settings = Settings{DefaultModel: "minimax-h3-max-turbo", RoundRobin: true, VideoRetentionDays: 7, InspectEnabled: true, InspectIntervalMin: 30}
+	}
+	doLog("info", "store loaded", map[string]interface{}{"accounts": len(s.Accounts), "keys": len(s.Keys), "videos": len(s.Videos)})
+}
+
+func (s *Store) save() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b, _ := json.MarshalIndent(s, "", " ")
+	tmp := s.file + ".tmp"
+	os.WriteFile(tmp, b, 0644)
+	os.Rename(tmp, s.file)
+}
+
+// util
+
+func newID(prefix string) string {
+	b := make([]byte, 10)
+	rand.Read(b)
+	return prefix + "_" + hex.EncodeToString(b)
+}
+
+func safeJSON(b []byte) map[string]interface{} {
+	var m map[string]interface{}
+	json.Unmarshal(b, &m)
+	return m
+}
+
+func jwtPayload(token string) map[string]interface{} {
+	parts := strings.Split(token, ".")
+	if len(parts) < 2 {
+		return nil
+	}
+	pad := len(parts[1]) % 4
+	if pad > 0 {
+		parts[1] += strings.Repeat("=", 4-pad)
+	}
+	b, err := base64.URLEncoding.DecodeString(parts[1])
+	if err != nil {
+		return nil
+	}
+	return safeJSON(b)
+}
+
+var rtExtractor = regexp.MustCompile(`refresh_token\s*=\s*([A-Za-z0-9._\-+/=]+)`)
+
+func extractRefreshToken(raw string) string {
+	s := strings.Trim(strings.TrimSpace(raw), `"'`)
+	if m := rtExtractor.FindStringSubmatch(s); m != nil {
+		return m[1]
+	}
+	jwtLike := regexp.MustCompile(`^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$`)
+	if jwtLike.MatchString(s) {
+		return s
+	}
+	longTok := regexp.MustCompile(`^[A-Za-z0-9._\-+/=]{16,}$`)
+	if longTok.MatchString(s) {
+		return s
+	}
+	return ""
+}
+
+// upstream HTTP
+
+type UpResp struct {
+	Status int
+	Header http.Header
+	Body   []byte
+}
+
+// SetCookies from response set-cookie ?header?
+func (r *UpResp) SetCookies() []string {
+	return r.Header.Values("Set-Cookie")
+}
+
+func mergeCookies(old string, resp *UpResp) string {
+	jar := map[string]string{}
+	eat := func(s string) {
+		for _, part := range strings.Split(s, ";") {
+			part = strings.TrimSpace(part)
+			if i := strings.Index(part, "="); i > 0 {
+				jar[part[:i]] = part[i+1:]
+			}
+		}
+	}
+	eat(old)
+	for _, sc := range resp.SetCookies() {
+		eat(strings.Split(sc, ";")[0])
+	}
+	var pairs []string
+	for k, v := range jar {
+		pairs = append(pairs, k+"="+v)
+	}
+	return strings.Join(pairs, "; ")
+}
+
+func pickCookie(cookies, name string) string {
+	re := regexp.MustCompile(`(?:^|;\s*)` + name + `=([^;]+)`)
+	m := re.FindStringSubmatch(cookies)
+	if m != nil {
+		return m[1]
+	}
+	return ""
+}
+
+func upstream(method, urlPath string, body []byte, cookies string, hdr map[string]string) (*UpResp, error) {
+	req, err := http.NewRequest(method, upstreamBase+urlPath, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
+	req.Header.Set("Origin", "https://app.infinall.ai")
+	req.Header.Set("Referer", "https://app.infinall.ai/")
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if cookies != "" {
+		req.Header.Set("Cookie", cookies)
+	}
+	for k, v := range hdr {
+		req.Header.Set(k, v)
+	}
+	resp, err := upstreamClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
+	return &UpResp{Status: resp.StatusCode, Header: resp.Header, Body: b}, nil
+}
+
+// request + ? panic
+// sseClient: short-timeout client for event streams (hangs otherwise)
+var sseClient = &http.Client{Timeout: 8 * time.Second}
+
+func upstreamRetry(method, urlPath string, body []byte, cookies string, hdr map[string]string) *UpResp {
+	for attempt := 1; attempt <= 3; attempt++ {
+		r, err := upstream(method, urlPath, body, cookies, hdr)
+		if err == nil {
+			return r
+		}
+		doLog("warn", "upstream fail, retry "+fmt.Sprint(attempt), map[string]interface{}{"err": err.Error(), "path": urlPath})
+		time.Sleep(time.Duration(attempt*2) * time.Second)
+	}
+	return &UpResp{Status: 0, Body: []byte(`{"success":false,"message":"upstream unreachable"}`)}
+}
+
+// account/pool
+
+func accountRefresh(acc *Account) error {
+	for attempt := 1; attempt <= 3; attempt++ {
+		r := upstreamRetry("POST", "/auth/refresh", nil, acc.Cookies, nil)
+		if r.Status == 0 {
+			continue
+		}
+		if r.Status != 200 {
+			acc.RefreshFailCnt++
+			acc.LastRefresh = time.Now().UnixMilli()
+			if acc.RefreshFailCnt >= 3 {
+				acc.Status = "expired"
+			}
+			store.save()
+			return fmt.Errorf("refresh %d: %s", r.Status, truncate(string(r.Body), 120))
+		}
+		j := safeJSON(r.Body)
+		if j["success"] != true {
+			return fmt.Errorf("refresh failed: %s", truncate(string(r.Body), 120))
+		}
+		acc.Cookies = mergeCookies(acc.Cookies, r)
+		if data, ok := j["data"].(map[string]interface{}); ok {
+			if rt, ok := data["refreshToken"].(string); ok && rt != "" {
+				acc.RefreshToken = rt
+			}
+			if at, ok := data["accessToken"].(string); ok {
+				acc.AccessToken = at
+				if pl := jwtPayload(at); pl != nil {
+					if exp, ok := pl["exp"].(float64); ok {
+						acc.TokenExp = int64(exp) * 1000
+					}
+					if pl2, ok := pl["plan"].(string); ok {
+						acc.Plan = pl2
+					}
+					if em, ok := pl["email"].(string); ok {
+						acc.Email = em
+					}
+				}
+			}
+		}
+		// busy idlexpired ?idle
+		if acc.Status != "busy" {
+			acc.Status = "idle"
+		}
+		acc.RefreshFailCnt = 0
+		acc.LastRefresh = time.Now().UnixMilli()
+		store.save()
+		return nil
+	}
+	acc.RefreshFailCnt++
+	store.save()
+	return fmt.Errorf("upstream unreachable after 3 attempts")
+}
+
+func truncate(s string, n int) string {
+	if len(s) > n {
+		return s[:n]
+	}
+	return s
+}
+
+func accountGetActive() *Account {
+	store.mu.Lock()
+	pool := []*Account{}
+	for _, a := range store.Accounts {
+		if a.Status == "active" || a.Status == "idle" {
+			pool = append(pool, a)
+		}
+	}
+	store.mu.Unlock()
+	if len(pool) == 0 {
+		// try refresh all once?
+		store.mu.Lock()
+		all := append([]*Account{}, store.Accounts...)
+		store.mu.Unlock()
+		for _, a := range all {
+			accountRefresh(a)
+		}
+		store.mu.Lock()
+		for _, a := range store.Accounts {
+			if a.Status == "active" || a.Status == "idle" {
+				pool = append(pool, a)
+			}
+		}
+		store.mu.Unlock()
+		if len(pool) == 0 {
+			return nil
+		}
+	}
+	// usy dle weight?
+	now := time.Now().UnixMilli()
+	best := pool[0]
+	bestScore := -1.0
+	for _, a := range pool {
+		// weight = =
+		score := 0.0
+		if a.LastAssignedAt == 0 {
+			score = 1e9
+		} else {
+			score = float64(now-a.LastAssignedAt) / 1000.0
+		}
+		if score > bestScore {
+			bestScore = score
+			best = a
+		}
+	}
+	acc := best
+	// mark busy on assign?busy
+	store.mu.Lock()
+	acc.Status = "busy"
+	acc.LastAssignedAt = now
+	acc.AssignCount++
+	store.mu.Unlock()
+	store.save()
+	if acc.AccessToken == "" || acc.TokenExp-time.Now().UnixMilli() < 120000 {
+		if err := accountRefresh(acc); err != nil {
+			doLog("warn", "refresh on pick failed", map[string]interface{}{"id": acc.ID, "err": err.Error()})
+			acc.Status = "idle"
+			store.save()
+			// ?
+			for _, a := range pool {
+				if a.ID != acc.ID {
+					return accountGetActiveByID(a.ID)
+				}
+			}
+			return nil
+		}
+	}
+	return acc
+}
+
+// accountPeek returns the account without marking it busy (read-only use).
+func accountPeek(id string) *Account {
+	store.mu.Lock()
+	var acc *Account
+	for _, a := range store.Accounts {
+		if a.ID == id {
+			acc = a
+		}
+	}
+	store.mu.Unlock()
+	if acc == nil {
+		return nil
+	}
+	if acc.AccessToken == "" || acc.TokenExp-time.Now().UnixMilli() < 120000 {
+		accountRefresh(acc)
+	}
+	return acc
+}
+
+func accountGetActiveByID(id string) *Account {
+	store.mu.Lock()
+	var acc *Account
+	for _, a := range store.Accounts {
+		if a.ID == id && (a.Status == "active" || a.Status == "idle" || a.Status == "busy") {
+			acc = a
+		}
+	}
+	store.mu.Unlock()
+	if acc == nil {
+		return nil
+	}
+	now := time.Now().UnixMilli()
+	store.mu.Lock()
+	acc.Status = "busy"
+	acc.LastAssignedAt = now
+	acc.AssignCount++
+	store.mu.Unlock()
+	store.save()
+	if acc.AccessToken == "" || acc.TokenExp-time.Now().UnixMilli() < 120000 {
+		if err := accountRefresh(acc); err != nil {
+			acc.Status = "idle"
+			store.save()
+			return nil
+		}
+	}
+	return acc
+}
+
+// accountRelease: call
+func accountRelease(acc *Account) {
+	if acc == nil {
+		return
+	}
+	store.mu.Lock()
+	if acc.Status == "busy" {
+		acc.Status = "idle"
+	}
+	store.mu.Unlock()
+	store.save()
+}
+
+func addAccountFromRT(rtRaw, name string) map[string]interface{} {
+	rt := extractRefreshToken(rtRaw)
+	if rt == "" {
+		return map[string]interface{}{"ok": false, "error": "鏃犳硶璇嗗埆 refresh_token 鏍煎紡"}
+	}
+	acc := &Account{
+		ID: newID("acc"), Email: "pending", Plan: "free", Name: name,
+		Cookies: "refresh_token=" + rt, RefreshToken: rt,
+		Status: "idle", AddedAt: time.Now().UnixMilli(), AuthMode: "rt",
+	}
+	if err := accountRefresh(acc); err != nil {
+		return map[string]interface{}{"ok": false, "error": err.Error()}
+	}
+	// ?/users/me
+	if r := upstreamRetry("GET", "/users/me", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken}); r.Status == 200 {
+		if j := safeJSON(r.Body); j["success"] == true {
+			if data, ok := j["data"].(map[string]interface{}); ok {
+				if v, ok := data["email"].(string); ok {
+					acc.Email = v
+				}
+				if v, ok := data["id"].(string); ok {
+					acc.UserID = v
+				}
+				if v, ok := data["displayName"].(string); ok {
+					acc.Name = v
+				}
+				if v, ok := data["plan"].(string); ok {
+					acc.Plan = v
+				}
+			}
+		}
+	}
+	acc.Credits = fetchBalance(acc)
+	store.mu.Lock()
+	store.Accounts = append(store.Accounts, acc)
+	store.mu.Unlock()
+	store.save()
+	doLog("info", "account added (RT)", map[string]interface{}{"id": acc.ID, "email": acc.Email})
+	return map[string]interface{}{"ok": true, "accountId": acc.ID, "email": acc.Email, "status": acc.Status, "credits": acc.Credits}
+}
+
+func fetchBalance(acc *Account) map[string]interface{} {
+	r := upstreamRetry("GET", "/credits/balance", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+	if r.Status == 200 {
+		if j := safeJSON(r.Body); j["success"] == true {
+			if d, ok := j["data"].(map[string]interface{}); ok {
+				return d
+			}
+		}
+	}
+	return nil
+}
+
+// model?
+
+type VModel struct {
+	ID       string `json:"id"`
+	Upstream string `json:"upstream"`
+	Name     string `json:"name"`
+	Free     bool   `json:"free"`
+	MaxSec   int    `json:"maxSec"`
+}
+
+var videoModels = []VModel{
+	{"minimax-h3-max-turbo", "fal-minimax-h3-max-turbo", "MiniMax H3 Max Turbo", true, 180},
+	{"minimax-h3-max", "fal-minimax-h3-max", "MiniMax H3 Max", true, 180},
+	{"ltx-2.5-pro", "fal-ltx-2-5-pro", "LTX 2.5 Pro", true, 180},
+	{"kling-v3-pro", "fal-kling-v3-pro", "Kling V3 Pro", true, 180},
+	{"happyhorse-1.1", "fal-happyhorse-1.1", "HappyHorse 1.1", false, 180},
+	{"pixverse-v6", "fal-pixverse-v6", "PixVerse V6", false, 180},
+	{"ltx-2.3", "fal-ltx-2.3", "LTX-2.3", false, 180},
+	{"p-video-2", "fal-p-video-2", "P-Video 2", false, 180},
+	{"heygen-video-1.0", "fal-heygen-video-1.0", "HeyGen Video 1.0", false, 180},
+	{"vidu-q3", "fal-vidu-q3", "Vidu Q3", false, 180},
+	{"happyhorse-1.0", "fal-happyhorse-1.0", "HappyHorse 1.0", false, 180},
+	{"kling-4.0", "fal-kling-4.0", "Kling 4.0", false, 180},
+	{"kling-3.0-pro", "fal-kling-3-0-pro", "Kling 3.0 Pro", false, 180},
+	{"kling-3.0-omni-pro", "fal-kling-3-0-omni-pro", "Kling 3.0 Omni Pro", false, 180},
+	{"kling-3.0-turbo", "fal-kling-3-0-turbo", "Kling 3.0 Turbo", false, 180},
+	{"kling-3.0-4k", "fal-kling-3-0-4k", "Kling 3.0 4K", false, 180},
+	{"minimax-h3", "fal-minimax-h3", "MiniMax H3", false, 180},
+	{"seedance-2.5", "fal-seedance-2.5", "Seedance 2.5", false, 180},
+	{"seedance-2.0", "fal-seedance-2.0", "Seedance 2.0", false, 180},
+	{"seedance-2.0-fast", "fal-seedance-2.0-fast", "Seedance 2.0 Fast", false, 180},
+	{"seedance-2.0-mini", "fal-seedance-2.0-mini", "Seedance 2.0 Mini", false, 180},
+	{"veo-3.1-fast", "fal-veo-3.1-fast", "Veo 3.1 Fast", false, 180},
+	{"veo-3.1-lite", "fal-veo-3.1-lite", "Veo 3.1 Lite", false, 180},
+	{"wan-3.0", "fal-wan-3.0", "Wan 3.0", false, 180},
+	{"wan-3.0-prime", "fal-wan-3.0-prime", "Wan 3.0 Prime", false, 180},
+	{"wan-2.7", "fal-wan-2.7", "Wan 2.7", false, 180},
+	{"grok-imagine-video-1.5", "fal-grok-imagine-video-1.5", "Grok Imagine Video 1.5", false, 180},
+	{"grok-imagine-video-1.5-lite", "fal-grok-imagine-video-1.5-lite", "Grok Imagine Video 1.5 Lite", false, 180},
+	{"flux-3-video", "fal-flux-3-video", "FLUX 3 Video", false, 180},
+}
+
+type CModel struct {
+	ID       string `json:"id"`
+	Upstream string `json:"upstream"`
+	Name     string `json:"name"`
+	Provider string `json:"provider"`
+}
+
+var chatModels = []CModel{
+	{"claude-opus-5.5", "claude-opus-5-5", "Claude Opus 5.5", "Anthropic"},
+	{"claude-sonnet-5.5", "claude-sonnet-5-5", "Claude Sonnet 5.5", "Anthropic"},
+	{"claude-fable-5.2", "claude-fable-5-2", "Claude Fable 5.2", "Anthropic"},
+	{"gpt-6.2-astra", "gpt-6.2-astra", "GPT-6.2 Astra", "OpenAI"},
+	{"gpt-6.2-sol", "gpt-6.2-sol", "GPT-6.2 Sol", "OpenAI"},
+	{"glm-5.3", "FW-GLM-5.3", "GLM 5.3", "Zhipu"},
+	{"kimi-k3.1-pro", "Kimi-K3.1-Pro", "Kimi K3.1 Pro", "Moonshot"},
+}
+
+func findVideoModel(idOrUpstream string) *VModel {
+	for i := range videoModels {
+		if videoModels[i].ID == idOrUpstream || videoModels[i].Upstream == idOrUpstream {
+			return &videoModels[i]
+		}
+	}
+	return nil
+}
+
+// comment
+
+var exportQualities = map[string]bool{"720p": true, "1080p": true, "2k": true, "4k": true}
+
+func videoCreate(params map[string]interface{}, callLog *CallLog) (int, map[string]interface{}) {
+	t0 := time.Now()
+	// 14 log?
+	callLog.CallID = newID("call")
+
+	callLog.StartedAt = t0.UnixMilli()
+	callLog.UpdatedAt = callLog.StartedAt
+	callLog.RecordedAt = callLog.StartedAt
+	callLog.Phase = "account-pick"
+	callLog.Status = "running"
+	callLog.Model, _ = params["model"].(string)
+	if callLog.Model == "" {
+		store.mu.Lock()
+		callLog.Model = store.Settings.DefaultModel
+		store.mu.Unlock()
+	}
+	callLog.Endpoint = "/v1/video/generations"
+	callLog.Summary = "瑙嗛鐢熸垚璇锋眰"
+	if rb, err := json.Marshal(params); err == nil {
+		callLog.Request = truncate(string(rb), 500)
+	}
+	addCallLog(callLog)
+	updLog := func(phase, summary string) {
+		callLog.Phase = phase
+		if summary != "" {
+			callLog.Summary = summary
+		}
+		callLog.UpdatedAt = time.Now().UnixMilli()
+		callLog.DurationMs = time.Since(t0).Milliseconds()
+		callLog.RecordedAt = time.Now().UnixMilli()
+	}
+
+	acc := accountGetActive()
+	if acc == nil {
+		updLog("account-pick", "澶辫触锛氬彿姹犳棤鍙敤璐﹀彿")
+		finishLog(callLog, "failed")
+		return 503, map[string]interface{}{"error": map[string]interface{}{"message": "鍙锋睜鏃犲彲鐢ㄨ处鍙?鈥?璇峰湪闈㈡澘娣诲姞 refresh_token", "type": "no_account"}}
+	}
+	callLog.AccountID = acc.ID
+	callLog.AccountEmail = acc.Email
+	updLog("account-pick", "account " + acc.Email + " (busy)")
+	prompt, _ := params["prompt"].(string)
+	if prompt == "" {
+		prompt, _ = params["input"].(string) // OpenAI Sora SDK field
+	}
+	if prompt == "" {
+		prompt, _ = params["description"].(string)
+	}
+	if prompt == "" {
+		accountRelease(acc)
+		updLog("validate", "澶辫触锛歱rompt 缂哄け")
+		finishLog(callLog, "failed")
+		return 400, map[string]interface{}{"error": map[string]interface{}{"message": "prompt is required"}}
+	}
+	modelID, _ := params["model"].(string)
+	if modelID == "" {
+		store.mu.Lock()
+		modelID = store.Settings.DefaultModel
+		store.mu.Unlock()
+	}
+	model := findVideoModel(modelID)
+	if model == nil {
+		ids := []string{}
+		for _, m := range videoModels {
+			ids = append(ids, m.ID)
+		}
+		accountRelease(acc)
+		updLog("validate", "澶辫触锛氭湭鐭ユā鍨?"+modelID)
+		finishLog(callLog, "failed")
+		return 400, map[string]interface{}{"error": map[string]interface{}{"message": "鏈煡妯″瀷: " + modelID, "available": ids}}
+	}
+	durationSec := 15
+	if v, ok := params["durationSec"].(float64); ok && v >= 1 {
+		durationSec = int(v)
+	} else if v, ok := params["seconds"].(float64); ok && v >= 1 {
+		durationSec = int(v)
+	}
+	if durationSec > model.MaxSec {
+		durationSec = model.MaxSec
+	}
+	quality, _ := params["quality"].(string)
+	if !exportQualities[quality] {
+		quality = "1080p"
+	}
+	ratio, _ := params["ratio"].(string)
+	if ratio == "" {
+		ratio, _ = params["aspectRatio"].(string)
+	}
+	if ratio == "" {
+		ratio = "16:9"
+	}
+	fps := 30
+	if v, ok := params["fps"].(float64); ok {
+		fps = int(v)
+	}
+	variantCount := 1
+	if v, ok := params["variantCount"].(float64); ok && v >= 1 {
+		variantCount = int(v)
+	} else if v, ok := params["n"].(float64); ok && v >= 1 {
+		variantCount = int(v)
+	}
+	if variantCount > 4 {
+		variantCount = 4
+	}
+	planningEnabled := false
+	if v, ok := params["planningEnabled"].(bool); ok {
+		planningEnabled = v
+	}
+	imageURL, _ := params["imageUrl"].(string)
+
+	// 1. ? DTO ? {prompt, quality, variantCount, durationSec, ratio, fps, model, planningEnabled}
+	var createResp *UpResp
+	hdr := map[string]string{"Authorization": "Bearer " + acc.AccessToken}
+	if imageURL != "" {
+		requestObj := map[string]interface{}{
+			"prompt":        prompt,
+			"quality":       quality,
+			"variantCount":  variantCount,
+			"durationSec":   durationSec,
+			"ratio":         ratio,
+			"fps":           fps,
+			"model":         model.Upstream,
+			"planningEnabled": planningEnabled,
+			"imageUrl":      imageURL,
+			"consentAccepted": true,
+			"roles":         []interface{}{},
+		}
+		rj, _ := json.Marshal(requestObj)
+		boundary := "----GoBoundary" + newID("")
+		var fd bytes.Buffer
+		fd.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"request\"\r\n\r\n" + string(rj) + "\r\n")
+		fd.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"roles\"\r\n\r\n[]\r\n")
+		fd.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"consentAccepted\"\r\n\r\ntrue\r\n")
+		fd.WriteString("--" + boundary + "--\r\n")
+		createResp = upstreamRetry("POST", "/video/video-projects/from-inputs", fd.Bytes(), acc.Cookies, map[string]string{
+			"Authorization": "Bearer " + acc.AccessToken,
+			"Content-Type":  "multipart/form-data; boundary=" + boundary,
+		})
+	} else {
+		requestObj := map[string]interface{}{
+			"prompt":          prompt,
+			"quality":         quality,
+			"variantCount":    variantCount,
+			"durationSec":     durationSec,
+			"ratio":           ratio,
+			"fps":             fps,
+			"model":           model.Upstream,
+			"planningEnabled": planningEnabled,
+		}
+		rj, _ := json.Marshal(requestObj)
+		createResp = upstreamRetry("POST", "/video/video-projects", rj, acc.Cookies, hdr)
+	}
+	if createResp.Status == 0 || createResp.Status >= 400 {
+		accountRelease(acc)
+		updLog("create-project", "澶辫触: "+fmt.Sprint(createResp.Status)+" "+truncate(string(createResp.Body), 120))
+		finishLog(callLog, "failed")
+		return apiErr(createResp)
+	}
+	cj := safeJSON(createResp.Body)
+	if cj["success"] != true {
+		accountRelease(acc)
+		updLog("create-project", "澶辫触: "+truncate(string(createResp.Body), 120))
+		finishLog(callLog, "failed")
+		return 502, map[string]interface{}{"error": map[string]interface{}{"message": "create failed: " + truncate(string(createResp.Body), 200)}}
+	}
+	data, _ := cj["data"].(map[string]interface{})
+	// ?DTO {data:{project:{id,...}}} {data:{id}}
+	projectID := ""
+	if proj, ok := data["project"].(map[string]interface{}); ok {
+		projectID, _ = proj["id"].(string)
+	} else if v, ok := data["id"].(string); ok {
+		projectID = v
+	}
+
+	// upstream creates plans asynchronously; poll until they appear
+	planID := ""
+	var creditsHeld interface{}
+	for attempt := 0; attempt < 10; attempt++ {
+		detailResp := upstreamRetry("GET", "/video/video-projects/"+projectID, nil, acc.Cookies, hdr)
+		detail := safeJSON(detailResp.Body)
+		if dd, ok := detail["data"].(map[string]interface{}); ok {
+			if plans, ok := dd["plans"].([]interface{}); ok && len(plans) > 0 {
+				if pe, ok := plans[0].(map[string]interface{}); ok {
+					planID, _ = pe["id"].(string)
+				}
+			}
+		}
+		if planID != "" {
+			break
+		}
+		time.Sleep(2 * time.Second)
+	}
+	if planID == "" {
+		// studio
+		studioResp := upstreamRetry("GET", "/video/video-projects/studio/"+projectID, nil, acc.Cookies, hdr)
+		studio := safeJSON(studioResp.Body)
+		if sd, ok := studio["data"].([]interface{}); ok && len(sd) > 0 {
+			if proj, ok := sd[0].(map[string]interface{}); ok {
+				if plans, ok := proj["plans"].([]interface{}); ok && len(plans) > 0 {
+					if pe, ok := plans[0].(map[string]interface{}); ok {
+						planID, _ = pe["id"].(string)
+					}
+				}
+			}
+		}
+	}
+	if planID == "" {
+		accountRelease(acc)
+		updLog("get-plan", "澶辫触: no plan created")
+		finishLog(callLog, "failed")
+		return 502, map[string]interface{}{"error": map[string]interface{}{"message": "no plan created", "projectId": projectID}}
+	}
+	updLog("get-plan", "plan 灏辩华 "+planID)
+
+	// 3. estimate ?quoteId
+	estResp := upstreamRetry("GET", "/video/video-projects/"+projectID+"/plans/"+planID+"/estimate", nil, acc.Cookies, hdr)
+	est := safeJSON(estResp.Body)
+	quoteID := ""
+	if ed, ok := est["data"].(map[string]interface{}); ok {
+		if v, ok := ed["quoteId"].(string); ok {
+			quoteID = v
+		} else if v, ok := ed["id"].(string); ok {
+			quoteID = v
+		}
+		if v, ok := ed["totalCredits"]; ok {
+			creditsHeld = v
+		} else if v, ok := ed["holdCredits"]; ok {
+			creditsHeld = v
+		}
+	}
+	if quoteID == "" {
+		accountRelease(acc)
+		updLog("estimate", "澶辫触: no quote")
+		finishLog(callLog, "failed")
+		return 502, map[string]interface{}{"error": map[string]interface{}{"message": "no quote", "projectId": projectID, "planId": planID}}
+	}
+	updLog("estimate", fmt.Sprintf("鎶ヤ环 %v credits", creditsHeld))
+
+	// 4. approve
+	aq, _ := json.Marshal(map[string]interface{}{"quoteId": quoteID})
+	aprResp := upstreamRetry("POST", "/video/video-projects/"+projectID+"/plans/"+planID+"/approve", aq, acc.Cookies, hdr)
+	if aprResp.Status >= 400 {
+		accountRelease(acc)
+		updLog("approve", "澶辫触: "+truncate(string(aprResp.Body), 120))
+		finishLog(callLog, "failed")
+		return 502, map[string]interface{}{"error": map[string]interface{}{"message": "approve failed: " + truncate(string(aprResp.Body), 200), "projectId": projectID, "planId": planID}}
+	}
+	updLog("approve", "approved, upstream rendering")
+
+	rec := &VideoJob{
+		ID: newID("vid"), ProjectID: projectID, PlanID: planID,
+		Prompt: prompt, Model: model.ID, ModelUpstream: model.Upstream,
+		Params:    map[string]interface{}{"durationSec": durationSec, "quality": quality, "ratio": ratio, "fps": fps, "variantCount": variantCount, "imageUrl": imageURL},
+		Status:    "running", CreatedAt: time.Now().UnixMilli(), UpdatedAt: time.Now().UnixMilli(),
+		AccountID: acc.ID, CreditsHeld: creditsHeld,
+	}
+	store.mu.Lock()
+	store.Videos = append(store.Videos, rec)
+	store.mu.Unlock()
+	store.save()
+	updLog("polling", "浠诲姟 "+rec.ID+" 杞涓紙璐﹀彿淇濇寔 busy 鑷虫覆鏌撳畬鎴愶級")
+	// busy render done videoPoll ?release
+	go func() {
+		videoPoll(rec.ID)
+		accountRelease(acc)
+		// closing log
+		callLog.Status = "success"
+		callLog.Summary = "娓叉煋瀹屾垚 " + rec.ID
+		callLog.UpdatedAt = time.Now().UnixMilli()
+		callLog.DurationMs = time.Since(t0).Milliseconds()
+		callLog.RecordedAt = time.Now().UnixMilli()
+	}()
+	finishLog(callLog, "success")
+	return 200, map[string]interface{}{"id": rec.ID, "status": "running", "projectId": projectID, "model": model.ID, "estimated_credits": creditsHeld, "created_at": time.UnixMilli(rec.CreatedAt).UTC().Format(time.RFC3339)}
+}
+
+func addCallLog(l *CallLog) {
+	callLogsMu.Lock()
+	callLogs = append(callLogs, l)
+	if len(callLogs) > 500 {
+		callLogs = callLogs[len(callLogs)-500:]
+	}
+	callLogsMu.Unlock()
+}
+
+func finishLog(l *CallLog, status string) {
+	l.Status = status
+	l.UpdatedAt = time.Now().UnixMilli()
+	l.RecordedAt = time.Now().UnixMilli()
+}
+
+func apiErr(r *UpResp) (int, map[string]interface{}) {
+	j := safeJSON(r.Body)
+	if j != nil {
+		return r.Status, j
+	}
+	return r.Status, map[string]interface{}{"error": map[string]interface{}{"message": truncate(string(r.Body), 300)}}
+}
+
+func videoPoll(vidID string) {
+	for i := 0; i < 240; i++ {
+		time.Sleep(10 * time.Second)
+
+		store.mu.Lock()
+		var rec *VideoJob
+		for _, v := range store.Videos {
+			if v.ID == vidID {
+				rec = v
+				break
+			}
+		}
+		if rec == nil {
+			store.mu.Unlock()
+			return
+		}
+		pid := rec.ProjectID
+		acctID := rec.AccountID
+		store.mu.Unlock()
+
+		acc := accountPeek(acctID)
+		if acc == nil {
+			acc = accountGetActive()
+		}
+		if acc == nil {
+			continue
+		}
+		r := upstreamRetry("GET", "/video/video-projects/"+pid+"/jobs", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+		j := safeJSON(r.Body)
+		jobs, _ := j["data"].([]interface{})
+		var doneJob, failedJob map[string]interface{}
+		maxProg := 0
+		for _, ji := range jobs {
+			jm, _ := ji.(map[string]interface{})
+			step, _ := jm["step"].(string)
+			st, _ := jm["status"].(string)
+			if p, ok := jm["progress"].(float64); ok && int(p) > maxProg {
+				maxProg = int(p)
+			}
+			if step == "finalize" && st == "completed" {
+				doneJob = jm
+			}
+			if st == "failed" {
+				failedJob = jm
+			}
+		}
+
+		if doneJob != nil {
+			rid, _ := doneJob["id"].(string)
+			var charged interface{}
+			if pl, ok := doneJob["payload"].(map[string]interface{}); ok {
+				if cc, ok := pl["chargedCredits"]; ok {
+					charged = cc
+				}
+			}
+			// resolve signed URL BEFORE taking the lock (network call must not hold mu)
+			signedURL := ""
+			if s := upstreamRetry("GET", "/video/renders/"+rid+"/url", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken}); s.Status == 200 {
+				if sj := safeJSON(s.Body); sj != nil {
+					if d, ok := sj["data"].(map[string]interface{}); ok {
+						signedURL, _ = d["url"].(string)
+					}
+				}
+			}
+			store.mu.Lock()
+			rec.RenderID = rid
+			rec.Status = "completed"
+			rec.Progress = 100
+			rec.Charged = charged
+			rec.UpdatedAt = time.Now().UnixMilli()
+			if signedURL != "" {
+				rec.URL = signedURL
+			}
+			store.mu.Unlock()
+			store.save()
+			go videoPersist(vidID)
+			doLog("info", "video completed", map[string]interface{}{"vid": vidID, "render": rid})
+			return
+		}
+
+		if failedJob != nil {
+			msg := "generation failed"
+			if pl, ok := failedJob["payload"].(map[string]interface{}); ok {
+				if e, ok := pl["error"].(string); ok && e != "" {
+					msg = e
+				}
+			}
+			store.mu.Lock()
+			rec.Status = "failed"
+			rec.Error = msg
+			rec.UpdatedAt = time.Now().UnixMilli()
+			store.mu.Unlock()
+			store.save()
+			doLog("warn", "video failed", map[string]interface{}{"vid": vidID, "err": msg})
+			return
+		}
+
+		store.mu.Lock()
+		if maxProg > rec.Progress {
+			rec.Progress = maxProg
+			rec.UpdatedAt = time.Now().UnixMilli()
+		}
+		store.mu.Unlock()
+	}
+
+	store.mu.Lock()
+	for _, v := range store.Videos {
+		if v.ID == vidID {
+			v.Status = "timeout"
+			v.UpdatedAt = time.Now().UnixMilli()
+		}
+	}
+	store.mu.Unlock()
+	store.save()
+}
+
+// videoURLFor returns the best playable URL for a job.
+// Local persisted file wins (never expires); otherwise fall back to the
+// upstream signed URL. The media token is appended for browser playback.
+func videoURLFor(rec *VideoJob) string {
+	if rec == nil || rec.Status != "completed" {
+		return ""
+	}
+	if rec.LocalPath != "" {
+		return "/media/" + rec.ID + ".mp4?t=" + mediaToken
+	}
+	return rec.URL
+}
+
+
+func videoGetResult(vidID string) *VideoJob {
+	store.mu.Lock()
+	var rec *VideoJob
+	for _, v := range store.Videos {
+		if v.ID == vidID {
+			rec = v
+		}
+	}
+	if rec == nil {
+		store.mu.Unlock()
+		return nil
+	}
+	status := rec.Status
+	acctID := rec.AccountID
+	projectID := rec.ProjectID
+	renderID := rec.RenderID
+	localPath := rec.LocalPath
+	store.mu.Unlock()
+
+	if status == "running" {
+		acc := accountPeek(acctID)
+		if acc == nil {
+			acc = accountGetActive()
+		}
+		if acc == nil {
+			return rec
+		}
+		r := upstreamRetry("GET", "/video/video-projects/"+projectID+"/jobs", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+		j := safeJSON(r.Body)
+		jobs, _ := j["data"].([]interface{})
+		var doneJob map[string]interface{}
+		maxProg := 0
+		for _, ji := range jobs {
+			jm, _ := ji.(map[string]interface{})
+			st, _ := jm["status"].(string)
+			if p, ok := jm["progress"].(float64); ok && int(p) > maxProg {
+				maxProg = int(p)
+			}
+			if st == "completed" && jm["step"] == "finalize" {
+				doneJob = jm
+			}
+		}
+		store.mu.Lock()
+		if doneJob != nil {
+			rid, _ := doneJob["id"].(string)
+			rec.RenderID = rid
+			rec.Status = "completed"
+			rec.Progress = 100
+			if pl, ok := doneJob["payload"].(map[string]interface{}); ok {
+				if cc, ok := pl["chargedCredits"]; ok {
+					rec.Charged = cc
+				}
+			}
+			rec.UpdatedAt = time.Now().UnixMilli()
+		}
+		if maxProg > rec.Progress {
+			rec.Progress = maxProg
+			rec.UpdatedAt = time.Now().UnixMilli()
+		}
+		shouldPersist := doneJob != nil
+		store.mu.Unlock()
+		store.save()
+		if shouldPersist {
+			go videoPersist(vidID)
+		}
+		return rec
+	}
+
+	if status == "completed" && renderID != "" && localPath == "" {
+		go videoPersist(vidID)
+	}
+	return rec
+}
+
+// Chat (OpenAI )
+
+
+// ------- video persistence / cleanup / inspect -------
+
+func videosDir() string {
+	d := filepath.Join(dataDir, "videos")
+	os.MkdirAll(d, 0755)
+	return d
+}
+
+// Download finished render to local disk; set rec.LocalPath.
+// persistInflight dedupes concurrent downloads of the same render.
+var persistInflight sync.Map
+
+// videoPersist downloads a finished render to local disk (idempotent, deduped).
+func videoPersist(vidID string) {
+	if _, loaded := persistInflight.LoadOrStore(vidID, struct{}{}); loaded {
+		return
+	}
+	defer persistInflight.Delete(vidID)
+	defer func() {
+		if r := recover(); r != nil {
+			doLog("warn", "persist panic", map[string]interface{}{"vid": vidID})
+		}
+	}()
+
+	store.mu.Lock()
+	var rec *VideoJob
+	for _, v := range store.Videos {
+		if v.ID == vidID {
+			rec = v
+		}
+	}
+	if rec == nil {
+		store.mu.Unlock()
+		return
+	}
+	acctID := rec.AccountID
+	renderID := rec.RenderID
+	already := rec.LocalPath
+	store.mu.Unlock()
+
+	if already != "" || renderID == "" {
+		return
+	}
+
+	acc := accountPeek(acctID)
+	if acc == nil {
+		acc = accountGetActive()
+	}
+	if acc == nil {
+		doLog("warn", "persist: no account", map[string]interface{}{"vid": vidID})
+		return
+	}
+
+	s := upstreamRetry("GET", "/video/renders/"+renderID+"/url", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+	sj := safeJSON(s.Body)
+	if sj == nil {
+		doLog("warn", "persist: no url json", map[string]interface{}{"vid": vidID})
+		return
+	}
+	d, _ := sj["data"].(map[string]interface{})
+	signedURL, _ := d["url"].(string)
+	if signedURL == "" {
+		doLog("warn", "persist: no signed url", map[string]interface{}{"vid": vidID})
+		return
+	}
+
+	resp, err := upstreamClient.Get(signedURL)
+	if err != nil {
+		doLog("warn", "persist: download fail", map[string]interface{}{"vid": vidID, "err": err.Error()})
+		return
+	}
+	defer resp.Body.Close()
+
+	local := filepath.Join(videosDir(), vidID+".mp4")
+	tmp := local + ".part"
+	f, err := os.Create(tmp)
+	if err != nil {
+		doLog("warn", "persist: create fail", map[string]interface{}{"vid": vidID, "err": err.Error()})
+		return
+	}
+	n, cerr := io.Copy(f, resp.Body)
+	f.Close()
+	if cerr != nil {
+		os.Remove(tmp)
+		doLog("warn", "persist: copy fail", map[string]interface{}{"vid": vidID, "err": cerr.Error()})
+		return
+	}
+	if err := os.Rename(tmp, local); err != nil {
+		os.Remove(tmp)
+		doLog("warn", "persist: rename fail", map[string]interface{}{"vid": vidID, "err": err.Error()})
+		return
+	}
+
+	store.mu.Lock()
+	rec.LocalPath = local
+	rec.FileSize = n
+	store.mu.Unlock()
+	store.save()
+	doLog("info", "video persisted", map[string]interface{}{"vid": vidID, "bytes": n})
+}
+
+// Periodic cleanup: delete local videos older than retention days.
+func cleanupLoop() {
+	for {
+		time.Sleep(30 * time.Minute)
+		store.mu.Lock()
+		days := store.Settings.VideoRetentionDays
+		store.mu.Unlock()
+		if days <= 0 {
+			continue
+		}
+		cutoff := time.Now().AddDate(0, 0, -days).UnixMilli()
+		store.mu.Lock()
+		removed := 0
+		for _, v := range store.Videos {
+			if v.LocalPath != "" && v.CreatedAt < cutoff {
+				os.Remove(v.LocalPath)
+				v.LocalPath = ""
+				v.FileSize = 0
+				removed++
+			}
+		}
+		store.mu.Unlock()
+		if removed > 0 {
+			store.save()
+			doLog("info", "cleanup removed", map[string]interface{}{"count": removed, "days": days})
+		}
+	}
+}
+
+// Account inspect: refresh + balance, mark expired accounts.
+func inspectLoop() {
+	for {
+		store.mu.Lock()
+		mins := store.Settings.InspectIntervalMin
+		enabled := store.Settings.InspectEnabled
+		store.mu.Unlock()
+		if !enabled || mins <= 0 {
+			time.Sleep(60 * time.Second)
+			continue
+		}
+		// release stale busy claims (caller died / restarted)
+		store.mu.Lock()
+		staleCut := time.Now().Add(-30 * time.Minute).UnixMilli()
+		for _, a := range store.Accounts {
+			if a.Status == "busy" && a.LastAssignedAt > 0 && a.LastAssignedAt < staleCut {
+				a.Status = "idle"
+			}
+		}
+		all := append([]*Account{}, store.Accounts...)
+		store.mu.Unlock()
+		for _, a := range all {
+			err := accountRefresh(a)
+			if err != nil {
+				continue // refresh() already marks expired
+			}
+			a.Credits = fetchBalance(a)
+			time.Sleep(2 * time.Second) // pace: avoid hammering upstream
+		}
+		store.save()
+		doLog("info", "inspect round done", map[string]interface{}{"accounts": len(all)})
+		time.Sleep(time.Duration(mins) * time.Minute)
+	}
+}
+
+func chatCompletion(reqBody map[string]interface{}) (int, map[string]interface{}, string, bool, string) {
+	acc := accountGetActive()
+	defer accountRelease(acc)
+	if acc == nil {
+		return 503, map[string]interface{}{"error": map[string]interface{}{"message": "no available account in pool", "type": "no_account"}}, "", false, ""
+	}
+	modelID, _ := reqBody["model"].(string)
+	upModel := modelID
+	for _, m := range chatModels {
+		if m.ID == modelID || m.Upstream == modelID {
+			upModel = m.Upstream
+		}
+	}
+	if modelID == "" {
+		modelID = upModel
+	}
+	stream := false
+	if v, ok := reqBody["stream"].(bool); ok {
+		stream = v
+	}
+	messages, _ := reqBody["messages"].([]interface{})
+	lastUser := ""
+	var history []map[string]string
+	for _, mi := range messages {
+		m, _ := mi.(map[string]interface{})
+		role, _ := m["role"].(string)
+		content := ""
+		switch c := m["content"].(type) {
+		case string:
+			content = c
+		default:
+			cb, _ := json.Marshal(c)
+			content = string(cb)
+		}
+		if role == "user" {
+			lastUser = content
+		} else if role == "assistant" || role == "user" {
+			history = append(history, map[string]string{"role": role, "content": content})
+		}
+	}
+	if lastUser == "" {
+		lastUser = "hello"
+	}
+
+	boundary := "----GoBoundary" + newID("")
+	var fd bytes.Buffer
+	fd.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"message\"\r\n\r\n" + lastUser + "\r\n")
+	hb, _ := json.Marshal(history)
+	fd.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"history\"\r\n\r\n" + string(hb) + "\r\n")
+	fd.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n" + upModel + "\r\n")
+	fd.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"conversation_id\"\r\n\r\nconv-" + newID("") + "\r\n")
+	fd.WriteString("--" + boundary + "--\r\n")
+
+	r := upstreamRetry("POST", "/chat/api/chat", fd.Bytes(), acc.Cookies, map[string]string{
+		"Authorization": "Bearer " + acc.AccessToken,
+		"Content-Type":  "multipart/form-data; boundary=" + boundary,
+	})
+	if r.Status >= 400 || r.Status == 0 {
+		j := safeJSON(r.Body)
+		if j != nil {
+			return r.Status, j, "", false, modelID
+		}
+		return 502, map[string]interface{}{"error": map[string]interface{}{"message": truncate(string(r.Body), 200)}}, "", false, modelID
+	}
+	cj := safeJSON(r.Body)
+	recAcctID := acc.ID
+	runID := ""
+	if data, ok := cj["data"].(map[string]interface{}); ok {
+		if v, ok := data["runId"].(string); ok {
+			runID = v
+		} else if v, ok := data["id"].(string); ok {
+			runID = v
+		}
+	}
+	if runID == "" {
+		if v, ok := cj["run_id"].(string); ok {
+			runID = v
+		} else if v, ok := cj["id"].(string); ok {
+			runID = v
+		}
+	}
+	if runID == "" {
+		return 502, map[string]interface{}{"error": map[string]interface{}{"message": "no runId: " + truncate(string(r.Body), 200)}}, "", false, modelID
+	}
+	// SSE events
+	// poll run detail until status=done; content holds the answer
+	text := ""
+	for i := 0; i < 30; i++ {
+		time.Sleep(3 * time.Second)
+		acc2 := accountPeek(recAcctID)
+		if acc2 == nil {
+			acc2 = acc
+		}
+		rr := upstreamRetry("GET", "/chat/api/runs/"+runID, nil, acc2.Cookies, map[string]string{"Authorization": "Bearer " + acc2.AccessToken})
+		rj := safeJSON(rr.Body)
+		if rj == nil {
+			continue
+		}
+		st, _ := rj["status"].(string)
+		if c, ok := rj["content"].(string); ok && c != "" {
+			text = c
+			break
+		}
+		if st == "failed" {
+			return 502, map[string]interface{}{"error": map[string]interface{}{"message": "run failed"}}, "", false, modelID
+		}
+		if st == "done" && text == "" {
+			break
+		}
+	}
+	return 200, nil, text, stream, modelID
+}
+
+// comment
+
+// checkAuthNoCount validates an API key without incrementing its call counter.
+func checkAuthNoCount(r *http.Request) bool {
+	k := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	if k == "" {
+		return false
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for _, key := range store.Keys {
+		if key.Key == k && !key.Disabled {
+			return true
+		}
+	}
+	return false
+}
+
+// simple token-bucket rate limiter (per API key / per IP)
+type bucket struct {
+	tokens float64
+	last   time.Time
+}
+
+var (
+	rlMu      sync.Mutex
+	rlBuckets = map[string]*bucket{}
+	rlRate    = 10.0 // tokens per second
+	rlBurst   = 20.0 // burst capacity
+)
+
+// rateLimitOK returns false when the caller exceeded its budget.
+func rateLimitOK(identity string) bool {
+	if identity == "" {
+		identity = "anon"
+	}
+	now := time.Now()
+	rlMu.Lock()
+	defer rlMu.Unlock()
+	b, ok := rlBuckets[identity]
+	if !ok {
+		rlBuckets[identity] = &bucket{tokens: rlBurst - 1, last: now}
+		return true
+	}
+	elapsed := now.Sub(b.last).Seconds()
+	b.tokens += elapsed * rlRate
+	if b.tokens > rlBurst {
+		b.tokens = rlBurst
+	}
+	b.last = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
+
+// rlSweep drops idle buckets so the map cannot grow without bound.
+func rlSweep() {
+	for {
+		time.Sleep(10 * time.Minute)
+		cutoff := time.Now().Add(-30 * time.Minute)
+		rlMu.Lock()
+		for k, b := range rlBuckets {
+			if b.last.Before(cutoff) {
+				delete(rlBuckets, k)
+			}
+		}
+		rlMu.Unlock()
+	}
+}
+
+
+func checkAuth(r *http.Request) bool {
+	k := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	k = strings.TrimSpace(k)
+	if k == "" {
+		return false
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for _, key := range store.Keys {
+		if key.Key == k && !key.Disabled {
+			key.Calls++
+			return true
+		}
+	}
+	return false
+}
+
+func checkAdmin(r *http.Request, q url.Values) bool {
+	// Accept the admin secret ONLY via header. Query strings leak into
+	// browser history, proxy logs and Referer headers, so they are refused.
+	k := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+	if k == "" {
+		k = r.Header.Get("X-Admin-Token")
+	}
+	if k == "" {
+		return false
+	}
+	return subtleConstantTimeEqual(k, adminPassword)
+}
+
+// subtleConstantTimeEqual avoids leaking the admin secret through timing.
+func subtleConstantTimeEqual(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	var v byte
+	for i := 0; i < len(a); i++ {
+		v |= a[i] ^ b[i]
+	}
+	return v == 0
+}
+
+// HTTP
+
+func setJSON(w http.ResponseWriter, code int, v interface{}) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Access-Control-Allow-Origin", "*")
+	w.Header().Set("Access-Control-Allow-Headers", "authorization,content-type")
+	w.Header().Set("Access-Control-Allow-Methods", "GET,POST,DELETE,PATCH,OPTIONS")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
+
+func readBody(r *http.Request) map[string]interface{} {
+	ct := r.Header.Get("Content-Type")
+	limit := int64(10 << 20)
+
+	// multipart/form-data (official OpenAI SDK sends videos this way)
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(limit); err != nil {
+			return map[string]interface{}{}
+		}
+		out := map[string]interface{}{}
+		for k, v := range r.MultipartForm.Value {
+			if len(v) > 0 {
+				out[k] = v[0]
+			}
+		}
+		return out
+	}
+
+	// application/x-www-form-urlencoded
+	if strings.HasPrefix(ct, "application/x-www-form-urlencoded") {
+		if err := r.ParseForm(); err != nil {
+			return map[string]interface{}{}
+		}
+		out := map[string]interface{}{}
+		for k, v := range r.PostForm {
+			if len(v) > 0 {
+				out[k] = v[0]
+			}
+		}
+		return out
+	}
+
+	// JSON (default)
+	b, _ := io.ReadAll(io.LimitReader(r.Body, limit))
+	return safeJSON(b)
+}
+
+// normalizeBody converts string-typed numeric fields from form posts into numbers
+// so downstream code that expects float64 keeps working.
+func normalizeBody(in map[string]interface{}) map[string]interface{} {
+	if in == nil {
+		return map[string]interface{}{}
+	}
+	numeric := map[string]bool{
+		"durationSec": true, "seconds": true, "fps": true, "variantCount": true,
+		"n": true, "sceneCount": true, "videoRetentionDays": true, "inspectIntervalMin": true,
+	}
+	for k, v := range in {
+		if s, ok := v.(string); ok && numeric[k] {
+			if f, err := strconvParseFloat(s); err == nil {
+				in[k] = f
+			}
+		}
+	}
+	return in
+}
+
+func strconvParseFloat(s string) (float64, error) {
+	var f float64
+	_, err := fmt.Sscanf(strings.TrimSpace(s), "%g", &f)
+	return f, err
+}
+
+// secondsOf / sizeOf: OpenAI Sora response fields with sane defaults.
+func secondsOf(body map[string]interface{}) interface{} {
+	if v, ok := body["durationSec"]; ok && v != nil {
+		return v
+	}
+	if v, ok := body["seconds"]; ok && v != nil {
+		return v
+	}
+	return 15
+}
+
+func sizeOf(body map[string]interface{}) interface{} {
+	if v, ok := body["quality"]; ok && v != nil {
+		return v
+	}
+	if v, ok := body["size"]; ok && v != nil {
+		return v
+	}
+	return "1080p"
+}
+
+// Serve local mp4: playback inline, ?dl=1 forces download.
+// handleMedia serves a locally persisted mp4. Requires a valid API key OR
+// the admin token, so videos are not world-readable.
+func handleMedia(w http.ResponseWriter, r *http.Request) {
+	// Three ways in:
+	//   1. ?t=<mediaToken>  (panel <video>/<a> tags cannot send headers)
+	//   2. Authorization: Bearer <api key>
+	//   3. Authorization / X-Admin-Token: <admin secret>
+	q := r.URL.Query()
+	authorized := false
+	if t := q.Get("t"); t != "" && subtleConstantTimeEqual(t, mediaToken) {
+		authorized = true
+	}
+	if !authorized {
+		if c, err := r.Cookie("media_t"); err == nil && subtleConstantTimeEqual(c.Value, mediaToken) {
+			authorized = true
+		}
+	}
+	if !authorized {
+		authorized = checkAuthNoCount(r) || checkAdmin(r, url.Values{})
+	}
+	if !authorized {
+		setJSON(w, 401, map[string]interface{}{"error": map[string]string{"message": "unauthorized"}})
+		return
+	}
+
+	vidID := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/media/"), ".mp4")
+	if vidID == "" || strings.ContainsAny(vidID, "/\\.") {
+		setJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": "bad video id"}})
+		return
+	}
+
+	store.mu.Lock()
+	var localPath string
+	var createdMs int64
+	for _, v := range store.Videos {
+		if v.ID == vidID {
+			localPath = v.LocalPath
+			createdMs = v.CreatedAt
+		}
+	}
+	store.mu.Unlock()
+
+	if localPath == "" {
+		setJSON(w, 404, map[string]interface{}{"error": map[string]string{"message": "not found or not yet downloaded"}})
+		return
+	}
+	f, err := os.Open(localPath)
+	if err != nil {
+		setJSON(w, 404, map[string]interface{}{"error": map[string]string{"message": "file missing"}})
+		return
+	}
+	defer f.Close()
+
+	w.Header().Set("Content-Type", "video/mp4")
+	if q.Get("dl") == "1" {
+		w.Header().Set("Content-Disposition", "attachment; filename=\"infinall-"+vidID+".mp4\"")
+	}
+	http.ServeContent(w, r, vidID+".mp4", time.UnixMilli(createdMs), f)
+}
+
+func handleAPI(w http.ResponseWriter, r *http.Request) {
+	p := r.URL.Path
+	p = strings.TrimSuffix(p, "/") // tolerate trailing slash from OpenAI clients
+	q := r.URL.Query()
+
+	// rate limiting (per API key, falling back to client IP)
+	rlID := strings.TrimSpace(strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer "))
+	if rlID == "" {
+		host, _, err := net.SplitHostPort(r.RemoteAddr)
+		if err != nil {
+			host = r.RemoteAddr
+		}
+		rlID = "ip:" + host
+	}
+	if !rateLimitOK(rlID) {
+		w.Header().Set("Retry-After", "1")
+		setJSON(w, 429, map[string]interface{}{"error": map[string]interface{}{"message": "rate limit exceeded", "type": "rate_limit_error"}})
+		return
+	}
+
+	if r.Method == "OPTIONS" {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "authorization,content-type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET,POST,DELETE,PATCH,OPTIONS")
+		w.WriteHeader(204)
+		return
+	}
+
+	// OpenAI
+	if p == "/v1/models" && r.Method == "GET" {
+		if !checkAuth(r) {
+			setJSON(w, 401, map[string]interface{}{"error": map[string]string{"message": "invalid api key"}})
+			return
+		}
+		store.mu.Lock()
+		store.Stats.Requests++
+		store.mu.Unlock()
+		out := []map[string]interface{}{}
+		for _, m := range chatModels {
+			out = append(out, map[string]interface{}{"id": m.ID, "object": "model", "owned_by": m.Provider, "type": "chat"})
+		}
+		for _, m := range videoModels {
+			out = append(out, map[string]interface{}{"id": m.ID, "object": "model", "owned_by": "infinall", "type": "video", "free": m.Free, "max_seconds": m.MaxSec})
+		}
+		setJSON(w, 200, map[string]interface{}{"object": "list", "data": out})
+		return
+	}
+
+	if p == "/v1/chat/completions" && r.Method == "POST" {
+		if !checkAuth(r) {
+			setJSON(w, 401, map[string]interface{}{"error": map[string]string{"message": "invalid api key"}})
+			return
+		}
+		store.mu.Lock()
+		store.Stats.Requests++
+		store.mu.Unlock()
+	body := normalizeBody(readBody(r))
+		code, errObj, text, stream, usedModel := chatCompletion(body)
+		if errObj != nil {
+			store.mu.Lock()
+			store.Stats.Errors++
+			store.mu.Unlock()
+			store.save()
+			setJSON(w, code, errObj)
+			return
+		}
+		id_ := "chatcmpl-" + newID("")
+		nowS := time.Now().Unix()
+		if stream {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			f, _ := w.(http.Flusher)
+			chunks := []string{}
+			for i := 0; i < len(text); i += 60 {
+				e := i + 60
+				if e > len(text) {
+					e = len(text)
+				}
+				chunks = append(chunks, text[i:e])
+			}
+			for _, c := range chunks {
+				fmt.Fprintf(w, "data: %s\n\n", mustJSON(map[string]interface{}{
+					"id": id_, "object": "chat.completion.chunk", "created": nowS, "model": usedModel,
+					"choices": []map[string]interface{}{{"index": 0, "delta": map[string]string{"content": c}, "finish_reason": nil}},
+				}))
+				if f != nil {
+					f.Flush()
+				}
+			}
+			fmt.Fprintf(w, "data: %s\n\n", mustJSON(map[string]interface{}{
+				"id": id_, "object": "chat.completion.chunk", "created": nowS, "model": usedModel,
+				"choices": []map[string]interface{}{{"index": 0, "delta": map[string]string{}, "finish_reason": "stop"}},
+			}))
+			fmt.Fprint(w, "data: [DONE]\n\n")
+			if f != nil {
+				f.Flush()
+			}
+		} else {
+			setJSON(w, 200, map[string]interface{}{
+				"id": id_, "object": "chat.completion", "created": nowS, "model": usedModel,
+				"choices": []map[string]interface{}{{"index": 0, "message": map[string]string{"role": "assistant", "content": text}, "finish_reason": "stop"}},
+				"usage":   map[string]int{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+			})
+		}
+		doLog("info", "chat ok", map[string]interface{}{"model": usedModel, "chars": len(text)})
+		store.save()
+		return
+	}
+
+	// OpenAI Sora-compatible video API
+	if p == "/v1/videos" && r.Method == "POST" {
+		if !checkAuth(r) {
+			setJSON(w, 401, map[string]interface{}{"error": map[string]interface{}{"message": "invalid api key", "type": "invalid_request_error"}})
+			return
+		}
+		store.mu.Lock()
+		store.Stats.Requests++
+		store.mu.Unlock()
+	body := normalizeBody(readBody(r))
+		k := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		var kName, kID string
+		store.mu.Lock()
+		for _, key := range store.Keys {
+			if key.Key == k {
+				kName, kID = key.Name, key.ID
+			}
+		}
+		store.mu.Unlock()
+		cl := &CallLog{APIKeyID: kID, APIKeyName: kName}
+		code, resp := videoCreate(body, cl)
+		if code >= 400 {
+			store.mu.Lock()
+			store.Stats.Errors++
+			store.mu.Unlock()
+			store.save()
+			setJSON(w, code, resp)
+			return
+		}
+		store.save()
+		// OpenAI shape
+		out := map[string]interface{}{
+			"object":        "video",
+			"created_at":    time.Now().Unix(),
+			"status":        resp["status"],
+			"id":            resp["id"],
+			"model":         resp["model"],
+			"progress":      0,
+			"seconds":       secondsOf(body),
+			"size":          sizeOf(body),
+		}
+		setJSON(w, 200, out)
+		return
+	}
+	// GET /v1/videos/{id}/content redirect to local media
+	if strings.HasPrefix(p, "/v1/videos/") && strings.HasSuffix(p, "/content") && r.Method == "GET" {
+		if !checkAuth(r) {
+			setJSON(w, 401, map[string]interface{}{"error": map[string]interface{}{"message": "invalid api key", "type": "invalid_request_error"}})
+			return
+		}
+		vidID := strings.TrimSuffix(strings.TrimPrefix(p, "/v1/videos/"), "/content")
+		http.Redirect(w, r, "/media/"+vidID+".mp4?dl=1", 302)
+		return
+	}
+
+	// GET /v1/videos/{id} OpenAI shape (Sora-style polling)
+	if strings.HasPrefix(p, "/v1/videos/") && r.Method == "GET" {
+		if !checkAuth(r) {
+			setJSON(w, 401, map[string]interface{}{"error": map[string]interface{}{"message": "invalid api key", "type": "invalid_request_error"}})
+			return
+		}
+		vidID := strings.TrimPrefix(p, "/v1/videos/")
+		rec := videoGetResult(vidID)
+		if rec == nil {
+			setJSON(w, 404, map[string]interface{}{"error": map[string]interface{}{"message": "video not found", "type": "invalid_request_error"}})
+			return
+		}
+		progress := 0
+		if rec.Status == "completed" {
+			progress = 100
+		} else {
+			progress = rec.Progress
+		}
+		out := map[string]interface{}{
+			"object":     "video",
+			"id":         rec.ID,
+			"status":     rec.Status,
+			"model":      rec.Model,
+			"progress":   progress,
+			"url":        videoURLFor(rec),
+			"video_url":  videoURLFor(rec),
+			"created_at": rec.CreatedAt / 1000,
+		}
+		if rec.Status == "failed" {
+			out["error"] = map[string]interface{}{"message": rec.Error}
+		}
+		setJSON(w, 200, out)
+		return
+	}
+
+	if p == "/v1/video/generations" && r.Method == "POST" {
+		if !checkAuth(r) {
+			setJSON(w, 401, map[string]interface{}{"error": map[string]string{"message": "invalid api key"}})
+			return
+		}
+		store.mu.Lock()
+		store.Stats.Requests++
+		store.mu.Unlock()
+	body := normalizeBody(readBody(r))
+		k := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+
+		var kName, kID string
+		store.mu.Lock()
+		for _, key := range store.Keys {
+			if key.Key == k {
+				kName, kID = key.Name, key.ID
+			}
+		}
+		store.mu.Unlock()
+		cl := &CallLog{APIKeyID: kID, APIKeyName: kName}
+		code, resp := videoCreate(body, cl)
+		if code >= 400 {
+			store.mu.Lock()
+			store.Stats.Errors++
+			store.mu.Unlock()
+		}
+		store.save()
+		setJSON(w, code, resp)
+		return
+	}
+
+	if (strings.HasPrefix(p, "/v1/video/") || strings.HasPrefix(p, "/v1/videos/")) && r.Method == "GET" {
+		if !checkAuth(r) {
+			setJSON(w, 401, map[string]interface{}{"error": map[string]string{"message": "invalid api key"}})
+			return
+		}
+		vidID := p[strings.LastIndex(p, "/")+1:]
+		rec := videoGetResult(vidID)
+		if rec == nil {
+			setJSON(w, 404, map[string]interface{}{"error": map[string]string{"message": "not found"}})
+			return
+		}
+		videoURL := videoURLFor(rec)
+		setJSON(w, 200, map[string]interface{}{
+			"id": rec.ID, "status": rec.Status, "model": rec.Model, "prompt": rec.Prompt,
+			"params": rec.Params, "progress": rec.Progress, "video_url": videoURL,
+			"credits_held": rec.CreditsHeld, "credits_charged": rec.Charged,
+			"error": rec.Error,
+			"created_at": time.UnixMilli(rec.CreatedAt).UTC().Format(time.RFC3339),
+			"updated_at": time.UnixMilli(rec.UpdatedAt).UTC().Format(time.RFC3339),
+		})
+		return
+	}
+
+	if p == "/v1/videos" && r.Method == "GET" {
+		if !checkAuth(r) {
+			setJSON(w, 401, map[string]interface{}{"error": map[string]string{"message": "invalid api key"}})
+			return
+		}
+		store.mu.Lock()
+		out := []map[string]interface{}{}
+		for _, v := range store.Videos {
+			out = append(out, map[string]interface{}{"id": v.ID, "status": v.Status, "model": v.Model, "prompt": truncate(v.Prompt, 100), "progress": v.Progress, "url": v.URL})
+		}
+		store.mu.Unlock()
+		setJSON(w, 200, map[string]interface{}{"object": "list", "data": out})
+		return
+	}
+
+	// API
+	isAdmin := checkAdmin(r, q)
+	if isAdmin {
+		// let the browser load /media without extra headers
+		http.SetCookie(w, &http.Cookie{Name: "media_t", Value: mediaToken, Path: "/", SameSite: http.SameSiteLaxMode, MaxAge: 86400})
+	}
+	if !isAdmin {
+		setJSON(w, 403, map[string]interface{}{"error": "admin auth required"})
+		return
+	}
+
+	if p == "/api/media-token" {
+		setJSON(w, 200, map[string]interface{}{"token": mediaToken})
+		return
+	}
+
+	if p == "/api/overview" {
+		store.mu.Lock()
+		accs := []map[string]interface{}{}
+		for _, a := range store.Accounts {
+			accs = append(accs, map[string]interface{}{"id": a.ID, "email": a.Email, "name": a.Name, "plan": a.Plan, "status": a.Status, "credits": a.Credits, "addedAt": a.AddedAt, "lastRefresh": a.LastRefresh, "assignCount": a.AssignCount, "lastAssignedAt": a.LastAssignedAt})
+		}
+		keys := []map[string]interface{}{}
+		for _, k := range store.Keys {
+			keys = append(keys, map[string]interface{}{"id": k.ID, "key": k.Key, "name": k.Name, "createdAt": k.CreatedAt, "disabled": k.Disabled, "calls": k.Calls})
+		}
+		vt, vr, vc, vf := 0, 0, 0, 0
+		for _, v := range store.Videos {
+			vt++
+			if v.Status == "running" {
+				vr++
+			}
+			if v.Status == "completed" {
+				vc++
+			}
+			if v.Status == "failed" || v.Status == "timeout" {
+				vf++
+			}
+		}
+		ov := map[string]interface{}{
+			"accounts": accs, "keys": keys,
+			"videos":  map[string]int{"total": vt, "running": vr, "completed": vc, "failed": vf},
+			"stats":   store.Stats,
+			"settings": store.Settings,
+		}
+		store.mu.Unlock()
+		setJSON(w, 200, ov)
+		return
+	}
+
+	if p == "/api/accounts" && r.Method == "POST" {
+	body := normalizeBody(readBody(r))
+		rt, _ := body["refreshToken"].(string)
+		if rt == "" {
+			rt, _ = body["rt"].(string)
+		}
+		if rt == "" {
+			rt, _ = body["cookie"].(string)
+		}
+		name, _ := body["name"].(string)
+		if rt == "" {
+			if jwt, _ := body["jwt"].(string); jwt != "" {
+				setJSON(w, 400, map[string]interface{}{"ok": false, "error": "JWT 妯″紡宸插純鐢?鈥?璇锋彁渚?refresh_token锛堥暱鏈熷嚟鎹級"})
+				return
+			}
+			setJSON(w, 400, map[string]interface{}{"ok": false, "error": "闇€瑕?refresh_token 瀛楁"})
+			return
+		}
+		setJSON(w, 200, addAccountFromRT(rt, name))
+		return
+	}
+
+	if strings.HasPrefix(p, "/api/accounts/") && strings.HasSuffix(p, "/refresh") && r.Method == "POST" {
+		aid := strings.Split(strings.TrimPrefix(p, "/api/accounts/"), "/")[0]
+		store.mu.Lock()
+		var acc *Account
+		for _, a := range store.Accounts {
+			if a.ID == aid {
+				acc = a
+			}
+		}
+		store.mu.Unlock()
+		if acc == nil {
+			setJSON(w, 404, map[string]interface{}{"error": "not found"})
+			return
+		}
+		err := accountRefresh(acc)
+		if err == nil {
+			acc.Credits = fetchBalance(acc)
+		}
+		store.save()
+		setJSON(w, 200, map[string]interface{}{"ok": err == nil, "status": acc.Status, "error": errStr(err), "credits": acc.Credits})
+		return
+	}
+
+	if strings.HasPrefix(p, "/api/accounts/") && r.Method == "DELETE" {
+		aid := strings.TrimPrefix(p, "/api/accounts/")
+		store.mu.Lock()
+		out := store.Accounts[:0]
+		for _, a := range store.Accounts {
+			if a.ID != aid {
+				out = append(out, a)
+			}
+		}
+		store.Accounts = out
+		store.mu.Unlock()
+		store.save()
+		setJSON(w, 200, map[string]interface{}{"ok": true})
+		return
+	}
+
+	if p == "/api/keys" && r.Method == "POST" {
+	body := normalizeBody(readBody(r))
+		name, _ := body["name"].(string)
+		if name == "" {
+			name = "unnamed"
+		}
+		key := &APIKey{ID: newID("key"), Key: "sk-infinall-" + randHex(24), Name: name, CreatedAt: time.Now().UnixMilli()}
+		store.mu.Lock()
+		store.Keys = append(store.Keys, key)
+		store.mu.Unlock()
+		store.save()
+		setJSON(w, 200, key)
+		return
+	}
+
+	if strings.HasPrefix(p, "/api/keys/") && strings.HasSuffix(p, "/toggle") && r.Method == "POST" {
+		kid := strings.TrimSuffix(strings.TrimPrefix(p, "/api/keys/"), "/toggle")
+		store.mu.Lock()
+		for _, k := range store.Keys {
+			if k.ID == kid {
+				k.Disabled = !k.Disabled
+			}
+		}
+		store.mu.Unlock()
+		store.save()
+		setJSON(w, 200, map[string]interface{}{"ok": true})
+		return
+	}
+
+	if strings.HasPrefix(p, "/api/keys/") && r.Method == "DELETE" {
+		kid := strings.TrimPrefix(p, "/api/keys/")
+		store.mu.Lock()
+		out := store.Keys[:0]
+		for _, k := range store.Keys {
+			if k.ID != kid {
+				out = append(out, k)
+			}
+		}
+		store.Keys = out
+		store.mu.Unlock()
+		store.save()
+		setJSON(w, 200, map[string]interface{}{"ok": true})
+		return
+	}
+
+	if p == "/api/videos" {
+		store.mu.Lock()
+		vids := append([]*VideoJob{}, store.Videos...)
+		store.mu.Unlock()
+		out := []map[string]interface{}{}
+		for _, v := range vids {
+			if v.Status == "completed" && v.RenderID != "" && v.LocalPath == "" {
+				go videoPersist(v.ID)
+			}
+			if v.Status == "completed" {
+				if got := videoGetResult(v.ID); got != nil {
+					v = got
+				}
+			}
+			out = append(out, map[string]interface{}{"id": v.ID, "projectId": v.ProjectID, "prompt": v.Prompt, "model": v.Model, "params": v.Params, "status": v.Status, "progress": v.Progress, "url": v.URL, "error": v.Error, "createdAt": v.CreatedAt, "creditsHeld": v.CreditsHeld, "chargedCredits": v.Charged, "localPath": v.LocalPath, "fileSize": v.FileSize})
+		}
+		setJSON(w, 200, out)
+		return
+	}
+
+	if p == "/api/logs" {
+		logMu.Lock()
+		lines := append([]LogEntry{}, logLines...)
+		logMu.Unlock()
+		if len(lines) > 300 {
+			lines = lines[len(lines)-300:]
+		}
+		setJSON(w, 200, lines)
+		return
+	}
+
+	// calllog?4 ?
+	if p == "/api/call-logs" {
+		callLogsMu.Lock()
+		out := append([]*CallLog{}, callLogs...)
+		callLogsMu.Unlock()
+		// comment
+		for i, j := 0, len(out)-1; i < j; i, j = i+1, j-1 {
+			out[i], out[j] = out[j], out[i]
+		}
+		if len(out) > 300 {
+			out = out[:300]
+		}
+		setJSON(w, 200, out)
+		return
+	}
+
+	// registration job
+	if p == "/api/accounts/release-busy" && r.Method == "POST" {
+		store.mu.Lock()
+		n := 0
+		for _, a := range store.Accounts {
+			if a.Status == "busy" {
+				a.Status = "idle"
+				n++
+			}
+		}
+		store.mu.Unlock()
+		store.save()
+		setJSON(w, 200, map[string]interface{}{"ok": true, "released": n})
+		return
+	}
+	if p == "/api/settings" && r.Method == "POST" {
+	body := normalizeBody(readBody(r))
+		store.mu.Lock()
+		if v, ok := body["defaultModel"].(string); ok {
+			store.Settings.DefaultModel = v
+		}
+		if v, ok := body["roundRobin"].(bool); ok {
+			store.Settings.RoundRobin = v
+		}
+		if v, ok := body["videoRetentionDays"].(float64); ok {
+			store.Settings.VideoRetentionDays = int(v)
+		}
+		if v, ok := body["inspectEnabled"].(bool); ok {
+			store.Settings.InspectEnabled = v
+		}
+		if v, ok := body["inspectIntervalMin"].(float64); ok {
+			store.Settings.InspectIntervalMin = int(v)
+		}
+		st := store.Settings
+		store.mu.Unlock()
+		store.save()
+		setJSON(w, 200, st)
+		return
+	}
+
+	setJSON(w, 404, map[string]interface{}{"error": map[string]string{"message": "no route: " + p}})
+}
+
+func errStr(e error) string {
+	if e == nil {
+		return ""
+	}
+	return e.Error()
+}
+
+func mustJSON(v interface{}) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func randHex(n int) string {
+	b := make([]byte, n)
+	rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
+// comment
+
+//go:embed panel.html
+var panelFS embed.FS
+
+// task
+
+func periodic() {
+	for {
+		time.Sleep(5 * time.Minute)
+		store.mu.Lock()
+		all := append([]*Account{}, store.Accounts...)
+		store.mu.Unlock()
+		for _, a := range all {
+			if a.Status == "active" || strings.HasPrefix(a.Status, "error") {
+				if err := accountRefresh(a); err == nil {
+					a.Credits = fetchBalance(a)
+				}
+			}
+		}
+		store.save()
+	}
+}
+
+// main
+
+func main() {
+	store.load()
+	if f, err := os.OpenFile(filepath.Join(dataDir, "server.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0644); err == nil {
+		logFile = f
+		if st, err := f.Stat(); err == nil {
+			logFileBytes = st.Size()
+		}
+	}
+	go periodic()
+	go cleanupLoop()
+	go inspectLoop()
+	go rlSweep()
+
+	mux := http.NewServeMux()
+
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		store.mu.Lock()
+		accs := len(store.Accounts)
+		vids := len(store.Videos)
+		store.mu.Unlock()
+		setJSON(w, 200, map[string]interface{}{
+			"status":   "ok",
+			"accounts": accs,
+			"videos":   vids,
+			"uptime_s": int64(time.Since(startedAt).Seconds()),
+		})
+	})
+
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
+			raw, _ := panelFS.ReadFile("panel.html")
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "no-store")
+			w.Write(raw)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/media/") {
+			handleMedia(w, r)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") || strings.HasPrefix(r.URL.Path, "/v1/") {
+			handleAPI(w, r)
+			return
+		}
+		setJSON(w, 404, map[string]interface{}{"error": "not found"})
+	})
+
+	srv := &http.Server{
+		Addr:              ":" + port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	doLog("info", "infinall-proxy (go) listening", map[string]interface{}{"port": port, "dataDir": dataDir})
+	fmt.Println("infinall-proxy (go) on :" + port)
+
+	// graceful shutdown on SIGTERM/SIGINT
+	idleClosed := make(chan struct{})
+	go func() {
+		sig := make(chan os.Signal, 1)
+		signal.Notify(sig, syscall.SIGINT, syscall.SIGTERM)
+		<-sig
+		doLog("info", "shutting down", nil)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		srv.Shutdown(ctx)
+		close(idleClosed)
+	}()
+
+	if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		doLog("error", "listen fail", map[string]interface{}{"err": err.Error()})
+		os.Exit(1)
+	}
+	<-idleClosed
+	store.save()
+	doLog("info", "stopped", nil)
+}
+
+var startedAt = time.Now()
+
+// mediaToken authorises /media reads without exposing the admin password.
+// Rotates on every restart.
+var mediaToken = randHex(24)
+
