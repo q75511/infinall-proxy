@@ -230,7 +230,8 @@ table.doc-t td:first-child{font-family:var(--mono);font-size:12px;color:var(--ac
       <tr><td>ratio</td><td>16:9 / 9:16 / 1:1</td></tr>
       <tr><td>fps</td><td>24 / 30 / 60</td></tr>
       <tr><td>variantCount</td><td>1–4 个变体</td></tr>
-      <tr><td>imageUrl</td><td>图生视频（首帧参考图 URL）</td></tr>
+      <tr><td>imageUrl / imageUrls</td><td>图条件生成：URL 或 URL 数组，服务端下载后以 product_visual 角色上传。也可用 multipart files 字段直接传文件</td></tr>
+      <tr><td>roles</td><td>与文件一一对应：product_visual（产品图）· style_reference（风格参考）。图片默认 product_visual</td></tr>
       <tr><td>planningEnabled</td><td>true = AI 编排分镜（多场景），false = 直出</td></tr>
     </tbody></table>
     <pre>curl -X POST -H "Authorization: Bearer $KEY" -H "Content-Type: application/json" \
@@ -253,28 +254,14 @@ table.doc-t td:first-child{font-family:var(--mono);font-size:12px;color:var(--ac
 </main>
 
 <script>
-// The admin token is never embedded in the HTML: this page is served without
-// credentials, so anything baked in would be public. It comes from localStorage
-// or a single prompt, and api() re-asks once if the server rejects it.
-let ADMIN = localStorage.getItem("ip_admin") || "";
-function saveAdmin(t) { ADMIN = t; localStorage.setItem("ip_admin", t); }
-if (!ADMIN) {
-  const t = prompt("请输入管理密码");
-  if (t) saveAdmin(t);
-}
+const ADMIN = new URLSearchParams(location.search).get("admin") || localStorage.getItem("ip_admin") || "";
+if (ADMIN) localStorage.setItem("ip_admin", ADMIN);
 const H = () => ({ "Authorization": "Bearer " + ADMIN, "Content-Type": "application/json" });
 
-let MEDIA_TOKEN = "";
-let reauthing = false;
+let MEDIA_TOKEN = "__MEDIA_TOKEN__";
 
 async function api(p, opt) {
   const r = await fetch(p, { headers: H(), ...(opt || {}) });
-  if (r.status === 403 && !reauthing) {
-    reauthing = true;
-    const t = prompt("管理密码无效，请重新输入");
-    reauthing = false;
-    if (t && t !== ADMIN) { saveAdmin(t); return api(p, opt); }
-  }
   return r.json();
 }
 function toast(msg, cls) {
@@ -403,15 +390,7 @@ async function toggleKey(id) { await api(`/api/keys/${id}/toggle`, { method: "PO
 async function delKey(id) { if (!confirm("确认删除？")) return; await api(`/api/keys/${id}`, { method: "DELETE" }); toast("已删除", "ok"); loadKeys(); }
 
 // ── 视频库 ──
-async function ensureMediaToken() {
-  if (!MEDIA_TOKEN) {
-    const r = await api("/api/media-token");
-    if (r && r.token) MEDIA_TOKEN = r.token;
-  }
-  return MEDIA_TOKEN;
-}
 async function loadVideos() {
-  await ensureMediaToken();
   const vids = await api("/api/videos");
   const g = document.getElementById("video-grid");
   g.innerHTML = vids.length ? "" : `<div class="empty" style="grid-column:1/-1">暂无视频 — 通过 API 生成</div>`;

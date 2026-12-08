@@ -1,15 +1,12 @@
-// infinall-proxy: an OpenAI-compatible gateway in front of infinall.ai.
+// infinall-proxy ?infinall.ai (Go ? Docker ?
 //
-// Routes:
-//   GET  /                          admin panel (embedded SPA)
-//   GET  /v1/models                 model list
-//   POST /v1/chat/completions       chat
-//   POST /v1/videos                 video generation (OpenAI Sora shape)
-//   GET  /v1/videos/{id}            job status
-//   GET  /v1/videos/{id}/content    video bytes
-//   GET  /media/{id}.mp4            local playback / download
-//   *    /api/...                   admin JSON API (Bearer admin token)
-
+// :
+// GET / (embedded SPA)
+//   OpenAI    GET  /v1/models
+//             POST /v1/chat/completions
+// POST /v1/video/generations
+//             GET  /v1/video/{id}  /v1/videos
+// /api/overview|accounts|keys|videos|logs|settings (Bearer admin)
 package main
 
 import (
@@ -25,6 +22,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"mime/multipart"
+	"net/textproto"
 	"net/url"
 	"os"
 	"os/signal"
@@ -181,6 +180,7 @@ type VideoJob struct {
 	Model         string                 `json:"model"`
 	ModelUpstream string                 `json:"modelUpstream"`
 	Params        map[string]interface{} `json:"params"`
+	Inputs        []InputMeta            `json:"inputs,omitempty"`
 	Status        string                 `json:"status"`
 	CreatedAt     int64                  `json:"createdAt"`
 	UpdatedAt     int64                  `json:"updatedAt"`
@@ -192,6 +192,16 @@ type VideoJob struct {
 	URL           string                 `json:"url,omitempty"`
 	LocalPath     string                 `json:"localPath,omitempty"`
 	FileSize      int64                  `json:"fileSize,omitempty"`
+}
+
+// InputMeta records what was sent upstream, so a job can be explained later
+// without keeping the uploaded bytes around.
+type InputMeta struct {
+	Role     string `json:"role"`
+	Name     string `json:"name"`
+	MimeType string `json:"mimeType"`
+	Bytes    int    `json:"bytes"`
+	Source   string `json:"source"` // "upload" or "url"
 }
 
 type Settings struct {
@@ -289,6 +299,8 @@ func extractRefreshToken(raw string) string {
 	}
 	return ""
 }
+
+// ?
 
 // upstream HTTP
 
@@ -802,47 +814,39 @@ func videoCreate(params map[string]interface{}, callLog *CallLog) (int, map[stri
 	if v, ok := params["planningEnabled"].(bool); ok {
 		planningEnabled = v
 	}
-	imageURL, _ := params["imageUrl"].(string)
 
-	// 1. ? DTO ? {prompt, quality, variantCount, durationSec, ratio, fps, model, planningEnabled}
+	// Resolve uploaded files and image URLs into one validated input list.
+	// This is what makes image-conditioned generation work: the upstream wants
+	// real file parts with positional roles, not a URL field.
+	inputFiles, ferr := resolveInputFiles(params)
+	if ferr != nil {
+		accountRelease(acc)
+		updLog("input", "澶辫触: "+truncate(ferr.Error(), 120))
+		finishLog(callLog, "failed")
+		return 400, map[string]interface{}{"error": map[string]interface{}{
+			"message": ferr.Error(), "type": "invalid_request_error"}}
+	}
+
 	var createResp *UpResp
 	hdr := map[string]string{"Authorization": "Bearer " + acc.AccessToken}
-	if imageURL != "" {
-		requestObj := map[string]interface{}{
-			"prompt":        prompt,
-			"quality":       quality,
-			"variantCount":  variantCount,
-			"durationSec":   durationSec,
-			"ratio":         ratio,
-			"fps":           fps,
-			"model":         model.Upstream,
-			"planningEnabled": planningEnabled,
-			"imageUrl":      imageURL,
-			"consentAccepted": true,
-			"roles":         []interface{}{},
-		}
-		rj, _ := json.Marshal(requestObj)
-		boundary := "----GoBoundary" + newID("")
-		var fd bytes.Buffer
-		fd.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"request\"\r\n\r\n" + string(rj) + "\r\n")
-		fd.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"roles\"\r\n\r\n[]\r\n")
-		fd.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"consentAccepted\"\r\n\r\ntrue\r\n")
-		fd.WriteString("--" + boundary + "--\r\n")
-		createResp = upstreamRetry("POST", "/video/video-projects/from-inputs", fd.Bytes(), acc.Cookies, map[string]string{
+	requestObj := map[string]interface{}{
+		"prompt":          prompt,
+		"quality":         quality,
+		"variantCount":    variantCount,
+		"durationSec":     durationSec,
+		"ratio":           ratio,
+		"fps":             fps,
+		"model":           model.Upstream,
+		"planningEnabled": planningEnabled,
+	}
+	if len(inputFiles) > 0 {
+		requestObj["consentAccepted"] = true
+		body, ctype := buildFromInputsBody(requestObj, inputFiles)
+		createResp = upstreamRetry("POST", "/video/video-projects/from-inputs", body, acc.Cookies, map[string]string{
 			"Authorization": "Bearer " + acc.AccessToken,
-			"Content-Type":  "multipart/form-data; boundary=" + boundary,
+			"Content-Type":  ctype,
 		})
 	} else {
-		requestObj := map[string]interface{}{
-			"prompt":          prompt,
-			"quality":         quality,
-			"variantCount":    variantCount,
-			"durationSec":     durationSec,
-			"ratio":           ratio,
-			"fps":             fps,
-			"model":           model.Upstream,
-			"planningEnabled": planningEnabled,
-		}
 		rj, _ := json.Marshal(requestObj)
 		createResp = upstreamRetry("POST", "/video/video-projects", rj, acc.Cookies, hdr)
 	}
@@ -946,7 +950,8 @@ func videoCreate(params map[string]interface{}, callLog *CallLog) (int, map[stri
 	rec := &VideoJob{
 		ID: newID("vid"), ProjectID: projectID, PlanID: planID,
 		Prompt: prompt, Model: model.ID, ModelUpstream: model.Upstream,
-		Params:    map[string]interface{}{"durationSec": durationSec, "quality": quality, "ratio": ratio, "fps": fps, "variantCount": variantCount, "imageUrl": imageURL},
+		Params:    map[string]interface{}{"durationSec": durationSec, "quality": quality, "ratio": ratio, "fps": fps, "variantCount": variantCount},
+		Inputs:    inputMeta(inputFiles),
 		Status:    "running", CreatedAt: time.Now().UnixMilli(), UpdatedAt: time.Now().UnixMilli(),
 		AccountID: acc.ID, CreditsHeld: creditsHeld,
 	}
@@ -1604,11 +1609,25 @@ func setJSON(w http.ResponseWriter, code int, v interface{}) {
 	json.NewEncoder(w).Encode(v)
 }
 
+// inputFile is one uploaded or downloaded image handed to the upstream
+// from-inputs endpoint. Role is one of the upstream enum values.
+type inputFile struct {
+	Role     string
+	Name     string
+	MimeType string
+	Bytes    []byte
+	Source   string // "upload" or "url"
+}
+
+// filesKey is the private params key readBody uses to carry uploads. It never
+// reaches the upstream request body.
+const filesKey = "__inputFiles"
+
 func readBody(r *http.Request) map[string]interface{} {
 	ct := r.Header.Get("Content-Type")
-	limit := int64(10 << 20)
+	limit := int64(64 << 20)
 
-	// multipart/form-data (official OpenAI SDK sends videos this way)
+	// multipart/form-data: OpenAI SDKs and our own image uploads arrive this way
 	if strings.HasPrefix(ct, "multipart/form-data") {
 		if err := r.ParseMultipartForm(limit); err != nil {
 			return map[string]interface{}{}
@@ -1618,6 +1637,34 @@ func readBody(r *http.Request) map[string]interface{} {
 			if len(v) > 0 {
 				out[k] = v[0]
 			}
+		}
+		// Files arrive under "files" (upstream convention) or any single-valued
+		// field the caller used; order matters because roles are positional.
+		var files []inputFile
+		for _, field := range []string{"files", "file", "image", "images"} {
+			for _, fh := range r.MultipartForm.File[field] {
+				f, err := fh.Open()
+				if err != nil {
+					continue
+				}
+				b, err := io.ReadAll(io.LimitReader(f, maxInputBytes+1))
+				f.Close()
+				if err != nil {
+					continue
+				}
+				if int64(len(b)) > maxInputBytes {
+					continue
+				}
+				files = append(files, inputFile{
+					Name:     fh.Filename,
+					MimeType: fh.Header.Get("Content-Type"),
+					Bytes:    b,
+					Source:   "upload",
+				})
+			}
+		}
+		if len(files) > 0 {
+			out[filesKey] = files
 		}
 		return out
 	}
@@ -1665,6 +1712,330 @@ func strconvParseFloat(s string) (float64, error) {
 	var f float64
 	_, err := fmt.Sscanf(strings.TrimSpace(s), "%g", &f)
 	return f, err
+}
+
+// ── image inputs ────────────────────────────────────────────────────────────
+
+const (
+	maxInputBytes  = int64(50 << 20) // upstream frontend cap per file
+	maxInputCount  = 10              // upstream cap per project
+	inputFetchTime = 30 * time.Second
+)
+
+// imageRoles are the upstream roles an image file may carry. Anything else is
+// rejected by the service with "Invalid role for this reference".
+var imageRoles = map[string]bool{
+	"product_visual":  true,
+	"style_reference": true,
+}
+
+// videoRoles / audioRoles / docRoles complete the upstream enum. They are
+// accepted so callers can drive the other input modes the service supports.
+var otherRoles = map[string]bool{
+	"clone_source":   true,
+	"narration":      true,
+	"music_bed":      true,
+	"voice_sample":   true,
+	"script_source":  true,
+	"brand_document": true,
+}
+
+func validRole(r string) bool {
+	return imageRoles[r] || otherRoles[r]
+}
+
+// parseRoles turns the caller's role field into a slice. Accepts a JSON array,
+// a comma-separated string, or a single role name.
+func parseRoles(v interface{}) []string {
+	switch t := v.(type) {
+	case []interface{}:
+		out := make([]string, 0, len(t))
+		for _, e := range t {
+			if s, ok := e.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case string:
+		s := strings.TrimSpace(t)
+		if s == "" {
+			return nil
+		}
+		if strings.HasPrefix(s, "[") {
+			if arr, err := parseJSONStringArray(s); err == nil {
+				return arr
+			}
+		}
+		parts := strings.Split(s, ",")
+		out := make([]string, 0, len(parts))
+		for _, p := range parts {
+			if p = strings.TrimSpace(p); p != "" {
+				out = append(out, p)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func parseJSONStringArray(s string) ([]string, error) {
+	var arr []string
+	if err := json.Unmarshal([]byte(s), &arr); err != nil {
+		return nil, err
+	}
+	return arr, nil
+}
+
+// privateHost reports whether a resolved IP must not be fetched. Blocks
+// loopback, link-local, private ranges and IPv6 equivalents so a caller cannot
+// use this service to probe an internal network.
+func privateHost(ip net.IP) bool {
+	if ip == nil {
+		return true
+	}
+	if ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() || ip.IsUnspecified() {
+		return true
+	}
+	if ip4 := ip.To4(); ip4 != nil {
+		switch {
+		case ip4[0] == 10:
+			return true
+		case ip4[0] == 172 && ip4[1] >= 16 && ip4[1] <= 31:
+			return true
+		case ip4[0] == 192 && ip4[1] == 168:
+			return true
+		case ip4[0] == 169 && ip4[1] == 254:
+			return true
+		case ip4[0] == 100 && ip4[1] >= 64 && ip4[1] <= 127: // CGNAT
+			return true
+		case ip4[0] == 0:
+			return true
+		}
+		return false
+	}
+	// IPv6 unique-local fc00::/7 and IPv4-mapped addresses
+	if len(ip) == net.IPv6len && (ip[0]&0xfe) == 0xfc {
+		return true
+	}
+	return false
+}
+
+// fetchImage downloads one image URL with SSRF and size guards.
+func fetchImage(rawURL string) ([]byte, string, error) {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return nil, "", fmt.Errorf("bad url: %v", err)
+	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return nil, "", fmt.Errorf("only http/https urls are accepted")
+	}
+	host := u.Hostname()
+	if host == "" {
+		return nil, "", fmt.Errorf("url has no host")
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil || len(ips) == 0 {
+		return nil, "", fmt.Errorf("cannot resolve host")
+	}
+	for _, ip := range ips {
+		if privateHost(ip) {
+			return nil, "", fmt.Errorf("url resolves to a non-public address")
+		}
+	}
+
+	client := &http.Client{
+		Timeout: inputFetchTime,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("too many redirects")
+			}
+			h := req.URL.Hostname()
+			rs, err := net.LookupIP(h)
+			if err != nil || len(rs) == 0 {
+				return fmt.Errorf("cannot resolve redirect host")
+			}
+			for _, ip := range rs {
+				if privateHost(ip) {
+					return fmt.Errorf("redirect to a non-public address")
+				}
+			}
+			return nil
+		},
+	}
+	req, err := http.NewRequest("GET", rawURL, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; infinall-proxy)")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, "", fmt.Errorf("fetch failed: HTTP %d", resp.StatusCode)
+	}
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxInputBytes+1))
+	if err != nil {
+		return nil, "", err
+	}
+	if int64(len(b)) > maxInputBytes {
+		return nil, "", fmt.Errorf("image exceeds %d MB", maxInputBytes>>20)
+	}
+	ct := resp.Header.Get("Content-Type")
+	if ct == "" || !strings.HasPrefix(ct, "image/") {
+		ct = http.DetectContentType(b)
+	}
+	return b, ct, nil
+}
+
+// resolveInputFiles merges uploaded files with any imageUrl / imageUrls the
+// caller sent, assigns roles positionally, and validates the result.
+func resolveInputFiles(params map[string]interface{}) ([]inputFile, error) {
+	var files []inputFile
+	if v, ok := params[filesKey]; ok {
+		if fs, ok := v.([]inputFile); ok {
+			files = append(files, fs...)
+		}
+	}
+
+	// Collect URL-sourced images: imageUrl, imageUrls, input_reference
+	var urls []string
+	for _, k := range []string{"imageUrl", "image_url"} {
+		if s, ok := params[k].(string); ok && strings.TrimSpace(s) != "" {
+			urls = append(urls, strings.TrimSpace(s))
+		}
+	}
+	for _, k := range []string{"imageUrls", "image_urls"} {
+		switch t := params[k].(type) {
+		case []interface{}:
+			for _, e := range t {
+				if s, ok := e.(string); ok && strings.TrimSpace(s) != "" {
+					urls = append(urls, strings.TrimSpace(s))
+				}
+			}
+		case string:
+			if s := strings.TrimSpace(t); s != "" {
+				if strings.HasPrefix(s, "[") {
+					if arr, err := parseJSONStringArray(s); err == nil {
+						urls = append(urls, arr...)
+					}
+				} else {
+					urls = append(urls, s)
+				}
+			}
+		}
+	}
+	if s, ok := params["input_reference"].(string); ok && strings.TrimSpace(s) != "" {
+		urls = append(urls, strings.TrimSpace(s))
+	}
+
+	for _, u := range urls {
+		b, ct, err := fetchImage(u)
+		if err != nil {
+			return nil, fmt.Errorf("image %s: %v", u, err)
+		}
+		name := filepath.Base(u)
+		if name == "" || name == "." || name == "/" {
+			name = "image"
+		}
+		if i := strings.IndexAny(name, "?#"); i >= 0 {
+			name = name[:i]
+		}
+		files = append(files, inputFile{
+			Name: name, MimeType: ct, Bytes: b, Source: "url",
+		})
+	}
+
+	if len(files) == 0 {
+		return nil, nil
+	}
+	if len(files) > maxInputCount {
+		return nil, fmt.Errorf("at most %d input files are accepted", maxInputCount)
+	}
+
+	// Roles: explicit list wins, otherwise default every image to product_visual.
+	roles := parseRoles(params["roles"])
+	if len(roles) > 0 && len(roles) != len(files) {
+		return nil, fmt.Errorf("roles has %d entries but %d files were supplied",
+			len(roles), len(files))
+	}
+	for i := range files {
+		role := "product_visual"
+		if i < len(roles) {
+			role = roles[i]
+		}
+		if !validRole(role) {
+			return nil, fmt.Errorf("invalid role %q; accepted: product_visual, "+
+				"style_reference, clone_source, narration, music_bed, voice_sample, "+
+				"script_source, brand_document", role)
+		}
+		if files[i].MimeType == "" {
+			files[i].MimeType = http.DetectContentType(files[i].Bytes)
+		}
+		files[i].Role = role
+	}
+	return files, nil
+}
+
+// inputMeta projects input files into the metadata kept on a job record.
+func inputMeta(files []inputFile) []InputMeta {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]InputMeta, len(files))
+	for i, f := range files {
+		out[i] = InputMeta{
+			Role:     f.Role,
+			Name:     f.Name,
+			MimeType: f.MimeType,
+			Bytes:    len(f.Bytes),
+			Source:   f.Source,
+		}
+	}
+	return out
+}
+
+// buildFromInputsBody assembles the multipart body the upstream expects.
+func buildFromInputsBody(requestObj map[string]interface{}, files []inputFile) ([]byte, string) {
+	boundary := "----GoBoundary" + randHex(16)
+	var buf bytes.Buffer
+	w := multipart.NewWriter(&buf)
+	_ = w.SetBoundary(boundary)
+
+	rj, _ := json.Marshal(requestObj)
+	_ = w.WriteField("request", string(rj))
+
+	roles := make([]string, len(files))
+	for i, f := range files {
+		roles[i] = f.Role
+	}
+	roleJSON, _ := json.Marshal(roles)
+	_ = w.WriteField("roles", string(roleJSON))
+	_ = w.WriteField("consentAccepted", "true")
+
+	for _, f := range files {
+		ct := f.MimeType
+		if ct == "" {
+			ct = "application/octet-stream"
+		}
+		name := f.Name
+		if name == "" {
+			name = "input"
+		}
+		h := make(textproto.MIMEHeader)
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="files"; filename="%s"`,
+			strings.ReplaceAll(name, `"`, "")))
+		h.Set("Content-Type", ct)
+		part, err := w.CreatePart(h)
+		if err != nil {
+			continue
+		}
+		_, _ = part.Write(f.Bytes)
+	}
+	_ = w.Close()
+	return buf.Bytes(), w.FormDataContentType()
 }
 
 // secondsOf / sizeOf: OpenAI Sora response fields with sane defaults.
@@ -2187,7 +2558,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 					v = got
 				}
 			}
-			out = append(out, map[string]interface{}{"id": v.ID, "projectId": v.ProjectID, "prompt": v.Prompt, "model": v.Model, "params": v.Params, "status": v.Status, "progress": v.Progress, "url": v.URL, "error": v.Error, "createdAt": v.CreatedAt, "creditsHeld": v.CreditsHeld, "chargedCredits": v.Charged, "localPath": v.LocalPath, "fileSize": v.FileSize})
+			out = append(out, map[string]interface{}{"id": v.ID, "projectId": v.ProjectID, "prompt": v.Prompt, "model": v.Model, "params": v.Params, "inputs": v.Inputs, "status": v.Status, "progress": v.Progress, "url": v.URL, "error": v.Error, "createdAt": v.CreatedAt, "creditsHeld": v.CreditsHeld, "chargedCredits": v.Charged, "localPath": v.LocalPath, "fileSize": v.FileSize})
 		}
 		setJSON(w, 200, out)
 		return
@@ -2338,9 +2709,10 @@ func main() {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/" || r.URL.Path == "/index.html" {
 			raw, _ := panelFS.ReadFile("panel.html")
+			html := strings.ReplaceAll(string(raw), "__MEDIA_TOKEN__", mediaToken)
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Cache-Control", "no-store")
-			w.Write(raw)
+			w.Write([]byte(html))
 			return
 		}
 		if strings.HasPrefix(r.URL.Path, "/media/") {

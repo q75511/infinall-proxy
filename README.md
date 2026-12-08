@@ -77,10 +77,42 @@ curl http://localhost:8890/v1/videos \
 # poll, then download
 curl http://localhost:8890/v1/videos/<id> -H "Authorization: Bearer sk-infinall-..."
 curl -L http://localhost:8890/v1/videos/<id>/content -H "Authorization: Bearer sk-infinall-..." -o out.mp4
+
+# image-conditioned video (service downloads the image, then uploads it upstream)
+curl http://localhost:8890/v1/videos \
+  -H "Authorization: Bearer sk-infinall-..." \
+  -H "Content-Type: application/json" \
+  -d '{"model":"minimax-h3-max-turbo","prompt":"the product rotates slowly",
+       "imageUrl":"https://example.com/product.jpg","durationSec":6}'
 ```
 
 Both `prompt` and `input` are accepted; `multipart/form-data`, `application/x-www-form-urlencoded`,
 and JSON bodies all parse.
+
+### Image inputs
+
+The upstream accepts images under semantic roles, not frame positions. Supported roles:
+`product_visual` (default for every image) and `style_reference`, plus the other input modes
+`clone_source`, `narration`, `music_bed`, `voice_sample`, `script_source`, `brand_document`.
+
+Three ways to attach inputs:
+
+```sh
+# 1. JSON: one URL
+-d '{"prompt":"...","imageUrl":"https://example.com/a.jpg"}'
+# 2. JSON: several URLs
+-d '{"prompt":"...","imageUrls":["https://example.com/a.jpg","https://example.com/b.jpg"]}'
+# 3. multipart: real files, roles optional and positional
+curl -F 'prompt=...' -F 'model=...' -F 'files=@a.jpg' -F 'files=@b.jpg' \
+     -F 'roles=["product_visual","style_reference"]' ...
+```
+
+Rules: at most 10 files, 50 MB each; URLs are fetched server-side with a
+private-address blocklist (loopback, link-local, RFC1918, CGNAT) so the gateway cannot be
+used to probe internal networks; `roles` must match the file count.
+
+Note: the upstream conditions generation on these images but does not guarantee
+frame-exact reproduction — there is no last-frame or multi-keyframe mode upstream.
 
 ## Admin API
 
