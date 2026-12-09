@@ -12,7 +12,7 @@ package main
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
+	crypto_rand "crypto/rand"
 	"embed"
 	"encoding/base64"
 	"encoding/hex"
@@ -22,8 +22,8 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"mime/multipart"
 	"net/textproto"
+	"mime/multipart"
 	"net/url"
 	"os"
 	"os/signal"
@@ -256,7 +256,7 @@ func (s *Store) save() {
 
 func newID(prefix string) string {
 	b := make([]byte, 10)
-	rand.Read(b)
+	crypto_rand.Read(b)
 	return prefix + "_" + hex.EncodeToString(b)
 }
 
@@ -1147,7 +1147,7 @@ func videoGetResult(vidID string) *VideoJob {
 	localPath := rec.LocalPath
 	store.mu.Unlock()
 
-	if status == "running" {
+	if status == "running" || status == "timeout" {
 		acc := accountPeek(acctID)
 		if acc == nil {
 			acc = accountGetActive()
@@ -1158,7 +1158,7 @@ func videoGetResult(vidID string) *VideoJob {
 		r := upstreamRetry("GET", "/video/video-projects/"+projectID+"/jobs", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
 		j := safeJSON(r.Body)
 		jobs, _ := j["data"].([]interface{})
-		var doneJob map[string]interface{}
+		var doneJob, failedJob map[string]interface{}
 		maxProg := 0
 		for _, ji := range jobs {
 			jm, _ := ji.(map[string]interface{})
@@ -1168,6 +1168,9 @@ func videoGetResult(vidID string) *VideoJob {
 			}
 			if st == "completed" && jm["step"] == "finalize" {
 				doneJob = jm
+			}
+			if st == "failed" {
+				failedJob = jm
 			}
 		}
 		store.mu.Lock()
@@ -1182,16 +1185,42 @@ func videoGetResult(vidID string) *VideoJob {
 				}
 			}
 			rec.UpdatedAt = time.Now().UnixMilli()
+		} else if failedJob != nil && status == "running" {
+			// only a still-running job can be flipped to failed; a timeout that
+			// upstream reports failed stays timeout (it already released the
+			// account and was reported to the caller as timeout)
+			msg := "generation failed"
+			if pl, ok := failedJob["payload"].(map[string]interface{}); ok {
+				if e, ok := pl["error"].(string); ok && e != "" {
+					msg = e
+				}
+			}
+			rec.Status = "failed"
+			rec.Error = msg
+			rec.UpdatedAt = time.Now().UnixMilli()
+		} else if status == "timeout" && doneJob == nil && failedJob == nil {
+			// upstream says neither done nor failed: the render is still going,
+			// so resume polling instead of leaving it timed out.
+			rec.Status = "running"
+			if maxProg > rec.Progress {
+				rec.Progress = maxProg
+			}
+			rec.UpdatedAt = time.Now().UnixMilli()
 		}
-		if maxProg > rec.Progress {
+		if maxProg > rec.Progress && rec.Status != "timeout" {
 			rec.Progress = maxProg
 			rec.UpdatedAt = time.Now().UnixMilli()
 		}
 		shouldPersist := doneJob != nil
+		shouldRepoll := status == "timeout" && rec.Status == "running"
 		store.mu.Unlock()
 		store.save()
 		if shouldPersist {
 			go videoPersist(vidID)
+		}
+		if shouldRepoll {
+			// upstream is still rendering; take the polling back over
+			go videoPoll(vidID)
 		}
 		return rec
 	}
@@ -2553,10 +2582,12 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 			if v.Status == "completed" && v.RenderID != "" && v.LocalPath == "" {
 				go videoPersist(v.ID)
 			}
-			if v.Status == "completed" {
-				if got := videoGetResult(v.ID); got != nil {
-					v = got
-				}
+			// recoverable states: still running, or timed out while upstream
+			// may have finished long ago. Recover in the background so listing
+			// 25 stuck jobs does not serialize dozens of upstream calls.
+			if v.Status == "running" || v.Status == "timeout" {
+				vid := v.ID
+				go videoGetResult(vid)
 			}
 			out = append(out, map[string]interface{}{"id": v.ID, "projectId": v.ProjectID, "prompt": v.Prompt, "model": v.Model, "params": v.Params, "inputs": v.Inputs, "status": v.Status, "progress": v.Progress, "url": v.URL, "error": v.Error, "createdAt": v.CreatedAt, "creditsHeld": v.CreditsHeld, "chargedCredits": v.Charged, "localPath": v.LocalPath, "fileSize": v.FileSize})
 		}
@@ -2648,7 +2679,7 @@ func mustJSON(v interface{}) string {
 
 func randHex(n int) string {
 	b := make([]byte, n)
-	rand.Read(b)
+	crypto_rand.Read(b)
 	return hex.EncodeToString(b)
 }
 
