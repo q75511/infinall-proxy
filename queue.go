@@ -118,6 +118,32 @@ func hasRenderSlot() bool {
 	return inflightRenders() < cap
 }
 
+// claimUsableAccount claims the longest-idle account and guarantees its access
+// token is fresh: expired tokens are refreshed on the spot, and an account
+// whose refresh fails is skipped for the next candidate (up to 3 attempts).
+// A nil return means no usable account exists right now.
+func claimUsableAccount() *Account {
+	for tries := 0; tries < 3; tries++ {
+		acc := claimIdleAccount()
+		if acc == nil {
+			return nil
+		}
+		if acc.AccessToken != "" && acc.TokenExp-time.Now().UnixMilli() >= 120000 {
+			store.save()
+			return acc
+		}
+		if err := accountRefresh(acc); err != nil {
+			doLog("warn", "queued pick: refresh failed, trying next account",
+				map[string]interface{}{"id": acc.ID, "err": err.Error()})
+			// accountRefresh already marked it expired; do not hand it out
+			continue
+		}
+		store.save()
+		return acc
+	}
+	return nil
+}
+
 // acquireAccount waits until an account is free AND, when waitRender is set, a
 // render slot is available. It returns nil when the pool is empty or the wait
 // budget expires. The caller owns the returned account and must release it.
@@ -145,7 +171,7 @@ func acquireAccount(ctx context.Context, waitRender bool) (*Account, int) {
 		}
 		if !enabled {
 			// queuing disabled: behave like before, take it or leave it
-			return claimIdleAccount(), 0
+			return claimUsableAccount(), 0
 		}
 
 		slotOK := true
@@ -153,7 +179,7 @@ func acquireAccount(ctx context.Context, waitRender bool) (*Account, int) {
 			slotOK = false
 		}
 		if slotOK {
-			if acc := claimIdleAccount(); acc != nil {
+			if acc := claimUsableAccount(); acc != nil {
 				if ahead > 0 {
 					doLog("info", "queued request served", map[string]interface{}{"waitedAhead": ahead})
 				}

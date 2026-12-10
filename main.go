@@ -15,6 +15,7 @@ import (
 	crypto_rand "crypto/rand"
 	"embed"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -121,6 +122,7 @@ type Account struct {
 	ID              string                 `json:"id"`
 	Email           string                 `json:"email"`
 	UserID          string                 `json:"userId"`
+	WorkspaceID     string                 `json:"workspaceId,omitempty"` // X-Workspace-Id header
 	Plan            string                 `json:"plan"`
 	Name            string                 `json:"name"`
 	Cookies         string                 `json:"cookies"`
@@ -290,6 +292,16 @@ func newID(prefix string) string {
 	return prefix + "_" + hex.EncodeToString(b)
 }
 
+// randIntn is crypto/rand based; math/rand is not imported.
+func randIntn(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	b := make([]byte, 4)
+	crypto_rand.Read(b)
+	return int(binary.BigEndian.Uint32(b)) % n
+}
+
 func safeJSON(b []byte) map[string]interface{} {
 	var m map[string]interface{}
 	json.Unmarshal(b, &m)
@@ -380,10 +392,20 @@ func upstream(method, urlPath string, body []byte, cookies string, hdr map[strin
 	if err != nil {
 		return nil, err
 	}
+	// Full browser-fingerprint header set. The upstream is a NestJS app behind
+	// AWS WAF; missing Sec-Fetch / Accept-Language headers is exactly the kind
+	// of signal that gets an account flagged, so we look like the SPA.
 	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
 	req.Header.Set("Origin", "https://app.infinall.ai")
 	req.Header.Set("Referer", "https://app.infinall.ai/")
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	req.Header.Set("Sec-Ch-Ua", `"Chromium";v="141", "Google Chrome";v="141", "Not?A_Brand";v="24"`)
+	req.Header.Set("Sec-Ch-Ua-Mobile", "?0")
+	req.Header.Set("Sec-Ch-Ua-Platform", `"Windows"`)
+	req.Header.Set("Sec-Fetch-Dest", "empty")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	req.Header.Set("Sec-Fetch-Site", "same-site")
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -425,6 +447,16 @@ func accountRefresh(acc *Account) error {
 		r := upstreamRetry("POST", "/auth/refresh", nil, acc.Cookies, nil)
 		if r.Status == 0 {
 			continue
+		}
+		if r.Status == 401 {
+			// The refresh token itself is dead (revoked / account banned).
+			// No point retrying — mark expired immediately so the inspect
+			// loop can remove the account from the pool.
+			acc.RefreshFailCnt = 3
+			acc.LastRefresh = time.Now().UnixMilli()
+			acc.Status = "expired"
+			store.save()
+			return fmt.Errorf("refresh 401: refresh token revoked")
 		}
 		if r.Status != 200 {
 			acc.RefreshFailCnt++
@@ -515,7 +547,9 @@ func claimIdleAccount() *Account {
 }
 
 func accountGetActive() *Account {
-	acc := claimIdleAccount()
+	// claimUsableAccount (queue.go) guarantees a fresh token: expired tokens
+	// are refreshed on pick and refresh failures move to the next candidate.
+	acc := claimUsableAccount()
 	if acc == nil {
 		// pool looks empty: one refresh pass may bring accounts back
 		store.mu.Lock()
@@ -524,31 +558,34 @@ func accountGetActive() *Account {
 		for _, a := range all {
 			accountRefresh(a)
 		}
-		acc = claimIdleAccount()
+		acc = claimUsableAccount()
 		if acc == nil {
 			return nil
 		}
 	}
-	store.save()
-	if acc.AccessToken == "" || acc.TokenExp-time.Now().UnixMilli() < 120000 {
-		if err := accountRefresh(acc); err != nil {
-			doLog("warn", "refresh on pick failed", map[string]interface{}{"id": acc.ID, "err": err.Error()})
-			accountRelease(acc)
-			// try one more account rather than failing the request outright
-			if next := claimIdleAccount(); next != nil {
-				store.save()
-				if next.AccessToken != "" && next.TokenExp-time.Now().UnixMilli() >= 120000 {
-					return next
-				}
-				if err := accountRefresh(next); err == nil {
-					return next
-				}
-				accountRelease(next)
-			}
-			return nil
-		}
-	}
 	return acc
+}
+
+
+
+// authHeadersWith merges extra headers into authHeaders(acc).
+// authHeaders builds the header map every account-scoped upstream call needs:
+// bearer token plus the multi-tenant workspace header the real browser sends.
+func authHeaders(acc *Account) map[string]string {
+	h := map[string]string{"Authorization": "Bearer " + acc.AccessToken}
+	if acc.WorkspaceID != "" {
+		h["X-Workspace-Id"] = acc.WorkspaceID
+	}
+	return h
+}
+
+// authHeadersWith merges extra headers into authHeaders(acc).
+func authHeadersWith(acc *Account, extra map[string]string) map[string]string {
+	h := authHeaders(acc)
+	for k, v := range extra {
+		h[k] = v
+	}
+	return h
 }
 
 // accountPeek returns the account without marking it busy (read-only use).
@@ -626,8 +663,9 @@ func addAccountFromRT(rtRaw, name string) map[string]interface{} {
 	if err := accountRefresh(acc); err != nil {
 		return map[string]interface{}{"ok": false, "error": err.Error()}
 	}
-	// ?/users/me
-	if r := upstreamRetry("GET", "/users/me", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken}); r.Status == 200 {
+	// ?/users/me — also captures the workspace id so upstream calls can send
+	// X-Workspace-Id like the real browser does (multi-tenant routing header).
+	if r := upstreamRetry("GET", "/users/me", nil, acc.Cookies, authHeaders(acc)); r.Status == 200 {
 		if j := safeJSON(r.Body); j["success"] == true {
 			if data, ok := j["data"].(map[string]interface{}); ok {
 				if v, ok := data["email"].(string); ok {
@@ -642,6 +680,14 @@ func addAccountFromRT(rtRaw, name string) map[string]interface{} {
 				if v, ok := data["plan"].(string); ok {
 					acc.Plan = v
 				}
+				if ws, ok := data["workspace"].(map[string]interface{}); ok {
+					if v, ok := ws["id"].(string); ok {
+						acc.WorkspaceID = v
+					}
+				}
+				if v, ok := data["workspaceId"].(string); ok && acc.WorkspaceID == "" {
+					acc.WorkspaceID = v
+				}
 			}
 		}
 	}
@@ -655,7 +701,7 @@ func addAccountFromRT(rtRaw, name string) map[string]interface{} {
 }
 
 func fetchBalance(acc *Account) map[string]interface{} {
-	r := upstreamRetry("GET", "/credits/balance", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+	r := upstreamRetry("GET", "/credits/balance", nil, acc.Cookies, authHeaders(acc))
 	if r.Status == 200 {
 		if j := safeJSON(r.Body); j["success"] == true {
 			if d, ok := j["data"].(map[string]interface{}); ok {
@@ -868,7 +914,7 @@ func videoCreate(params map[string]interface{}, callLog *CallLog) (int, map[stri
 	}
 
 	var createResp *UpResp
-	hdr := map[string]string{"Authorization": "Bearer " + acc.AccessToken}
+	hdr := authHeaders(acc)
 	requestObj := map[string]interface{}{
 		"prompt":          prompt,
 		"quality":         quality,
@@ -882,10 +928,7 @@ func videoCreate(params map[string]interface{}, callLog *CallLog) (int, map[stri
 	if len(inputFiles) > 0 {
 		requestObj["consentAccepted"] = true
 		body, ctype := buildFromInputsBody(requestObj, inputFiles)
-		createResp = upstreamRetry("POST", "/video/video-projects/from-inputs", body, acc.Cookies, map[string]string{
-			"Authorization": "Bearer " + acc.AccessToken,
-			"Content-Type":  ctype,
-		})
+		createResp = upstreamRetry("POST", "/video/video-projects/from-inputs", body, acc.Cookies, authHeadersWith(acc, map[string]string{"Content-Type": ctype}))
 	} else {
 		rj, _ := json.Marshal(requestObj)
 		createResp = upstreamRetry("POST", "/video/video-projects", rj, acc.Cookies, hdr)
@@ -1066,7 +1109,7 @@ func videoPoll(vidID string) {
 		if acc == nil {
 			continue
 		}
-		r := upstreamRetry("GET", "/video/video-projects/"+pid+"/jobs", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+		r := upstreamRetry("GET", "/video/video-projects/"+pid+"/jobs", nil, acc.Cookies, authHeaders(acc))
 		j := safeJSON(r.Body)
 		jobs, _ := j["data"].([]interface{})
 		var doneJob, failedJob map[string]interface{}
@@ -1096,7 +1139,7 @@ func videoPoll(vidID string) {
 			}
 			// resolve signed URL BEFORE taking the lock (network call must not hold mu)
 			signedURL := ""
-			if s := upstreamRetry("GET", "/video/renders/"+rid+"/url", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken}); s.Status == 200 {
+			if s := upstreamRetry("GET", "/video/renders/"+rid+"/url", nil, acc.Cookies, authHeaders(acc)); s.Status == 200 {
 				if sj := safeJSON(s.Body); sj != nil {
 					if d, ok := sj["data"].(map[string]interface{}); ok {
 						signedURL, _ = d["url"].(string)
@@ -1205,7 +1248,7 @@ func videoGetResult(vidID string) *VideoJob {
 		if acc == nil {
 			return rec
 		}
-		r := upstreamRetry("GET", "/video/video-projects/"+projectID+"/jobs", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+		r := upstreamRetry("GET", "/video/video-projects/"+projectID+"/jobs", nil, acc.Cookies, authHeaders(acc))
 		// The account borrowed from the pool is released right away — the
 		// query is done and the poll loop (if any) uses its own peek/fallback.
 		if fallback {
@@ -1368,7 +1411,7 @@ func videoPersist(vidID string) {
 		defer accountRelease(acc)
 	}
 
-	s := upstreamRetry("GET", "/video/renders/"+renderID+"/url", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+	s := upstreamRetry("GET", "/video/renders/"+renderID+"/url", nil, acc.Cookies, authHeaders(acc))
 	sj := safeJSON(s.Body)
 	if sj == nil {
 		doLog("warn", "persist: no url json", map[string]interface{}{"vid": vidID})
@@ -1466,13 +1509,40 @@ func inspectLoop() {
 		}
 		all := append([]*Account{}, store.Accounts...)
 		store.mu.Unlock()
+		var removed []string
 		for _, a := range all {
 			err := accountRefresh(a)
 			if err != nil {
-				continue // refresh() already marks expired
+				// An expired account whose refresh fails is dead: the RT is
+				// revoked upstream (or the account is banned). Keeping it only
+				// pollutes the pool and the panel. One strike on expired is
+				// enough — accounts in good standing never fail refresh.
+				if a.Status == "expired" {
+					removed = append(removed, a.Email+" ("+a.ID+")")
+				}
+				continue
 			}
 			a.Credits = fetchBalance(a)
 			time.Sleep(2 * time.Second) // pace: avoid hammering upstream
+		}
+		if len(removed) > 0 {
+			store.mu.Lock()
+			kept := store.Accounts[:0]
+			for _, a := range store.Accounts {
+				drop := false
+				for _, em := range removed {
+					if a.Email+" ("+a.ID+")" == em {
+						drop = true
+						break
+					}
+				}
+				if !drop {
+					kept = append(kept, a)
+				}
+			}
+			store.Accounts = kept
+			store.mu.Unlock()
+			doLog("info", "inspect removed dead accounts", map[string]interface{}{"count": len(removed), "emails": removed})
 		}
 		store.save()
 		doLog("info", "inspect round done", map[string]interface{}{"accounts": len(all)})
@@ -1534,10 +1604,7 @@ func chatCompletion(reqBody map[string]interface{}) (int, map[string]interface{}
 	fd.WriteString("--" + boundary + "\r\nContent-Disposition: form-data; name=\"conversation_id\"\r\n\r\nconv-" + newID("") + "\r\n")
 	fd.WriteString("--" + boundary + "--\r\n")
 
-	r := upstreamRetry("POST", "/chat/api/chat", fd.Bytes(), acc.Cookies, map[string]string{
-		"Authorization": "Bearer " + acc.AccessToken,
-		"Content-Type":  "multipart/form-data; boundary=" + boundary,
-	})
+	r := upstreamRetry("POST", "/chat/api/chat", fd.Bytes(), acc.Cookies, authHeadersWith(acc, map[string]string{"Content-Type": "multipart/form-data; boundary=" + boundary}))
 	if r.Status >= 400 || r.Status == 0 {
 		j := safeJSON(r.Body)
 		if j != nil {
@@ -1574,7 +1641,7 @@ func chatCompletion(reqBody map[string]interface{}) (int, map[string]interface{}
 		if acc2 == nil {
 			acc2 = acc
 		}
-		rr := upstreamRetry("GET", "/chat/api/runs/"+runID, nil, acc2.Cookies, map[string]string{"Authorization": "Bearer " + acc2.AccessToken})
+		rr := upstreamRetry("GET", "/chat/api/runs/"+runID, nil, acc2.Cookies, authHeaders(acc2))
 		rj := safeJSON(rr.Body)
 		if rj == nil {
 			continue
@@ -2438,7 +2505,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		if acc != nil {
 			// find the upstream internal job id, then POST cancel
-			r := upstreamRetry("GET", "/video/video-projects/"+projectID+"/jobs", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+			r := upstreamRetry("GET", "/video/video-projects/"+projectID+"/jobs", nil, acc.Cookies, authHeaders(acc))
 			j := safeJSON(r.Body)
 			jobs, _ := j["data"].([]interface{})
 			for _, ji := range jobs {
@@ -2447,7 +2514,7 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 				if st != "completed" && st != "failed" && st != "cancelled" {
 					if jid, ok := jm["id"].(string); ok {
 						c := upstreamRetry("POST", "/video/video-projects/"+projectID+"/jobs/"+jid+"/cancel",
-							[]byte(`{}`), acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+							[]byte(`{}`), acc.Cookies, authHeaders(acc))
 						if c.Status < 400 {
 							cancelled = true
 						} else {
