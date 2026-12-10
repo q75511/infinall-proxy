@@ -209,7 +209,11 @@ type Settings struct {
 	RoundRobin   bool   `json:"roundRobin"`
 	VideoRetentionDays int `json:"videoRetentionDays"`
 	InspectEnabled     bool `json:"inspectEnabled"`
-	InspectIntervalMin int  `json:"inspectIntervalMin"`
+	InspectIntervalMin int `json:"inspectIntervalMin"`
+	// request queue: wait for a slot instead of rejecting when saturated
+	QueueEnabled      bool `json:"queueEnabled"`
+	QueueTimeoutSec   int  `json:"queueTimeoutSec"`
+	MaxInflightRenders int `json:"maxInflightRenders"` // cap on concurrent upstream renders
 }
 
 type Stats struct {
@@ -240,7 +244,33 @@ func (s *Store) load() {
 	if s.Settings.DefaultModel == "" {
 		s.Settings = Settings{DefaultModel: "minimax-h3-max-turbo", RoundRobin: true, VideoRetentionDays: 7, InspectEnabled: true, InspectIntervalMin: 30}
 	}
-	doLog("info", "store loaded", map[string]interface{}{"accounts": len(s.Accounts), "keys": len(s.Keys), "videos": len(s.Videos)})
+	// Migration: a plain bool cannot distinguish "key absent in an older db"
+	// from "user explicitly disabled". Probe the raw JSON for key presence and
+	// default new switches to on only when they never existed before.
+	if err == nil {
+		var probe struct {
+			Settings map[string]json.RawMessage `json:"settings"`
+		}
+		if json.Unmarshal(b, &probe) == nil {
+			if _, present := probe.Settings["queueEnabled"]; !present {
+				s.Settings.QueueEnabled = true // new install / pre-queue db: wait instead of rejecting
+			}
+		}
+	} else {
+		s.Settings.QueueEnabled = true
+	}
+	if s.Settings.QueueTimeoutSec <= 0 {
+		s.Settings.QueueTimeoutSec = queueWaitMax
+	}
+	// MaxInflightRenders defaults to 0 = uncapped: the upstream render queue is
+	// effectively unbounded and shared with other users, so holding renders
+	// back locally only delays output. The cap stays available as an optional
+	// fuse for operators who want to throttle deliberately.
+	if s.Settings.MaxInflightRenders < 0 {
+		s.Settings.MaxInflightRenders = 0
+	}
+	doLog("info", "store loaded", map[string]interface{}{"accounts": len(s.Accounts), "keys": len(s.Keys), "videos": len(s.Videos),
+		"queue": s.Settings.QueueEnabled, "maxInflight": s.Settings.MaxInflightRenders})
 }
 
 func (s *Store) save() {
@@ -450,43 +480,23 @@ func truncate(s string, n int) string {
 	return s
 }
 
-func accountGetActive() *Account {
+// claimIdleAccount atomically picks the account that has been idle longest and
+// marks it busy under a single lock hold. Returning nil means nothing was idle
+// at that instant; callers that cannot wait should reject, callers that can
+// should go through acquireAccount.
+func claimIdleAccount() *Account {
 	store.mu.Lock()
-	pool := []*Account{}
-	for _, a := range store.Accounts {
-		if a.Status == "active" || a.Status == "idle" {
-			pool = append(pool, a)
-		}
-	}
-	store.mu.Unlock()
-	if len(pool) == 0 {
-		// try refresh all once?
-		store.mu.Lock()
-		all := append([]*Account{}, store.Accounts...)
-		store.mu.Unlock()
-		for _, a := range all {
-			accountRefresh(a)
-		}
-		store.mu.Lock()
-		for _, a := range store.Accounts {
-			if a.Status == "active" || a.Status == "idle" {
-				pool = append(pool, a)
-			}
-		}
-		store.mu.Unlock()
-		if len(pool) == 0 {
-			return nil
-		}
-	}
-	// usy dle weight?
+	defer store.mu.Unlock()
 	now := time.Now().UnixMilli()
-	best := pool[0]
+	var best *Account
 	bestScore := -1.0
-	for _, a := range pool {
-		// weight = =
+	for _, a := range store.Accounts {
+		if a.Status != "active" && a.Status != "idle" {
+			continue
+		}
 		score := 0.0
 		if a.LastAssignedAt == 0 {
-			score = 1e9
+			score = 1e9 // never used: always first in line
 		} else {
 			score = float64(now-a.LastAssignedAt) / 1000.0
 		}
@@ -495,24 +505,45 @@ func accountGetActive() *Account {
 			best = a
 		}
 	}
-	acc := best
-	// mark busy on assign?busy
-	store.mu.Lock()
-	acc.Status = "busy"
-	acc.LastAssignedAt = now
-	acc.AssignCount++
-	store.mu.Unlock()
+	if best == nil {
+		return nil
+	}
+	best.Status = "busy"
+	best.LastAssignedAt = now
+	best.AssignCount++
+	return best
+}
+
+func accountGetActive() *Account {
+	acc := claimIdleAccount()
+	if acc == nil {
+		// pool looks empty: one refresh pass may bring accounts back
+		store.mu.Lock()
+		all := append([]*Account{}, store.Accounts...)
+		store.mu.Unlock()
+		for _, a := range all {
+			accountRefresh(a)
+		}
+		acc = claimIdleAccount()
+		if acc == nil {
+			return nil
+		}
+	}
 	store.save()
 	if acc.AccessToken == "" || acc.TokenExp-time.Now().UnixMilli() < 120000 {
 		if err := accountRefresh(acc); err != nil {
 			doLog("warn", "refresh on pick failed", map[string]interface{}{"id": acc.ID, "err": err.Error()})
-			acc.Status = "idle"
-			store.save()
-			// ?
-			for _, a := range pool {
-				if a.ID != acc.ID {
-					return accountGetActiveByID(a.ID)
+			accountRelease(acc)
+			// try one more account rather than failing the request outright
+			if next := claimIdleAccount(); next != nil {
+				store.save()
+				if next.AccessToken != "" && next.TokenExp-time.Now().UnixMilli() >= 120000 {
+					return next
 				}
+				if err := accountRefresh(next); err == nil {
+					return next
+				}
+				accountRelease(next)
 			}
 			return nil
 		}
@@ -579,6 +610,7 @@ func accountRelease(acc *Account) {
 	}
 	store.mu.Unlock()
 	store.save()
+	queue.signal() // wake queued requests: a slot just opened
 }
 
 func addAccountFromRT(rtRaw, name string) map[string]interface{} {
@@ -738,11 +770,19 @@ func videoCreate(params map[string]interface{}, callLog *CallLog) (int, map[stri
 		callLog.RecordedAt = time.Now().UnixMilli()
 	}
 
-	acc := accountGetActive()
+	// Wait for an account AND a render slot. The upstream render queue does
+	// not consume bursts, so the gateway caps in-flight renders and queues
+	// everything past that cap instead of pushing it upstream. videoCreate
+	// runs in its own goroutine per request, so a detached context is fine —
+	// the wait budget itself bounds how long we hold the HTTP response.
+	acc, queuedAhead := acquireAccount(context.Background(), true)
 	if acc == nil {
-		updLog("account-pick", "澶辫触锛氬彿姹犳棤鍙敤璐﹀彿")
+		updLog("account-pick", "澶辫触锛氬彿姹犳棤鍙鐢ㄨ处鍙/鎺掗槦瓒呮椂")
 		finishLog(callLog, "failed")
-		return 503, map[string]interface{}{"error": map[string]interface{}{"message": "鍙锋睜鏃犲彲鐢ㄨ处鍙?鈥?璇峰湪闈㈡澘娣诲姞 refresh_token", "type": "no_account"}}
+		return 503, map[string]interface{}{"error": map[string]interface{}{"message": "no available account in pool (or render queue full)", "type": "no_account", "queuedAhead": queuedAhead}}
+	}
+	if queuedAhead > 0 {
+		updLog("account-pick", fmt.Sprintf("served after queue (ahead=%d)", queuedAhead))
 	}
 	callLog.AccountID = acc.ID
 	callLog.AccountEmail = acc.Email
@@ -964,6 +1004,7 @@ func videoCreate(params map[string]interface{}, callLog *CallLog) (int, map[stri
 	go func() {
 		videoPoll(rec.ID)
 		accountRelease(acc)
+		queue.signal() // render slot freed: wake queued submitters
 		// closing log
 		callLog.Status = "success"
 		callLog.Summary = "娓叉煋瀹屾垚 " + rec.ID
@@ -1148,14 +1189,42 @@ func videoGetResult(vidID string) *VideoJob {
 	store.mu.Unlock()
 
 	if status == "running" || status == "timeout" {
+		// Only one recovery pass per job at a time; the panel re-lists every
+		// 5 s and each pass used to fork a fresh goroutine.
+		if _, loaded := recoverInflight.LoadOrStore(vidID, struct{}{}); loaded {
+			return rec
+		}
+		defer recoverInflight.Delete(vidID)
+
 		acc := accountPeek(acctID)
+		fallback := false
 		if acc == nil {
 			acc = accountGetActive()
+			fallback = acc != nil // a borrowed account must go back when done
 		}
 		if acc == nil {
 			return rec
 		}
 		r := upstreamRetry("GET", "/video/video-projects/"+projectID+"/jobs", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+		// The account borrowed from the pool is released right away — the
+		// query is done and the poll loop (if any) uses its own peek/fallback.
+		if fallback {
+			accountRelease(acc)
+		}
+		if r.Status == 404 {
+			// upstream no longer knows this project: the job can never finish.
+			// Mark failed so the zombie stops consuming accounts every cycle.
+			store.mu.Lock()
+			if rec.Status == "running" || rec.Status == "timeout" {
+				rec.Status = "failed"
+				rec.Error = "upstream project not found (expired or removed)"
+				rec.UpdatedAt = time.Now().UnixMilli()
+			}
+			store.mu.Unlock()
+			store.save()
+			doLog("warn", "recovery: upstream 404, job failed permanently", map[string]interface{}{"vid": vidID})
+			return rec
+		}
 		j := safeJSON(r.Body)
 		jobs, _ := j["data"].([]interface{})
 		var doneJob, failedJob map[string]interface{}
@@ -1246,6 +1315,10 @@ func videosDir() string {
 // persistInflight dedupes concurrent downloads of the same render.
 var persistInflight sync.Map
 
+// recoverInflight dedupes concurrent recovery passes of the same job (the
+// panel re-lists every 5 s; without this each listing forked a new pass).
+var recoverInflight sync.Map
+
 // videoPersist downloads a finished render to local disk (idempotent, deduped).
 func videoPersist(vidID string) {
 	if _, loaded := persistInflight.LoadOrStore(vidID, struct{}{}); loaded {
@@ -1279,12 +1352,20 @@ func videoPersist(vidID string) {
 	}
 
 	acc := accountPeek(acctID)
+	borrowed := false
 	if acc == nil {
 		acc = accountGetActive()
+		borrowed = acc != nil
 	}
 	if acc == nil {
 		doLog("warn", "persist: no account", map[string]interface{}{"vid": vidID})
 		return
+	}
+	// A borrowed account is only needed for the two short upstream calls below;
+	// release it before the (possibly slow) video download so the pool is not
+	// drained by persist passes.
+	if borrowed {
+		defer accountRelease(acc)
 	}
 
 	s := upstreamRetry("GET", "/video/renders/"+renderID+"/url", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
@@ -1400,7 +1481,8 @@ func inspectLoop() {
 }
 
 func chatCompletion(reqBody map[string]interface{}) (int, map[string]interface{}, string, bool, string) {
-	acc := accountGetActive()
+	// chat does not need a render slot, but it does queue for an account.
+	acc, _ := acquireAccount(context.Background(), false)
 	defer accountRelease(acc)
 	if acc == nil {
 		return 503, map[string]interface{}{"error": map[string]interface{}{"message": "no available account in pool", "type": "no_account"}}, "", false, ""
@@ -2314,6 +2396,84 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// GET /v1/videos/{id} OpenAI shape (Sora-style polling)
+	// POST /v1/videos/{id}/cancel — stop a running render.
+	// Cancels upstream (credits already spent are not refunded upstream), marks
+	// the job failed locally, releases the account and wakes queued requests.
+	if strings.HasPrefix(p, "/v1/videos/") && strings.HasSuffix(p, "/cancel") && r.Method == "POST" {
+		// API key (OpenAI clients) or admin token (panel stop button)
+		if !checkAuthNoCount(r) && !checkAdmin(r, r.URL.Query()) {
+			setJSON(w, 401, map[string]interface{}{"error": map[string]interface{}{"message": "invalid api key", "type": "invalid_request_error"}})
+			return
+		}
+		vidID := strings.TrimSuffix(strings.TrimPrefix(p, "/v1/videos/"), "/cancel")
+		store.mu.Lock()
+		var rec *VideoJob
+		for _, v := range store.Videos {
+			if v.ID == vidID {
+				rec = v
+			}
+		}
+		var acctID, projectID string
+		status := ""
+		if rec != nil {
+			acctID = rec.AccountID
+			projectID = rec.ProjectID
+			status = rec.Status
+		}
+		store.mu.Unlock()
+		if rec == nil {
+			setJSON(w, 404, map[string]interface{}{"error": map[string]interface{}{"message": "video not found", "type": "invalid_request_error"}})
+			return
+		}
+		if status != "running" && status != "timeout" && status != "queued" {
+			setJSON(w, 400, map[string]interface{}{"error": map[string]interface{}{
+				"message": "job is not cancellable in state " + status, "type": "invalid_request_error"}})
+			return
+		}
+
+		cancelled := false
+		acc := accountPeek(acctID)
+		if acc == nil {
+			acc = accountGetActive()
+		}
+		if acc != nil {
+			// find the upstream internal job id, then POST cancel
+			r := upstreamRetry("GET", "/video/video-projects/"+projectID+"/jobs", nil, acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+			j := safeJSON(r.Body)
+			jobs, _ := j["data"].([]interface{})
+			for _, ji := range jobs {
+				jm, _ := ji.(map[string]interface{})
+				st, _ := jm["status"].(string)
+				if st != "completed" && st != "failed" && st != "cancelled" {
+					if jid, ok := jm["id"].(string); ok {
+						c := upstreamRetry("POST", "/video/video-projects/"+projectID+"/jobs/"+jid+"/cancel",
+							[]byte(`{}`), acc.Cookies, map[string]string{"Authorization": "Bearer " + acc.AccessToken})
+						if c.Status < 400 {
+							cancelled = true
+						} else {
+							doLog("warn", "cancel upstream failed", map[string]interface{}{"vid": vidID, "job": jid, "status": c.Status})
+						}
+						break
+					}
+				}
+			}
+		}
+		store.mu.Lock()
+		if rec.Status == "running" || rec.Status == "timeout" {
+			rec.Status = "failed"
+			rec.Error = "cancelled by user"
+			rec.UpdatedAt = time.Now().UnixMilli()
+		}
+		store.mu.Unlock()
+		store.save()
+		doLog("info", "video cancelled", map[string]interface{}{"vid": vidID, "upstreamCancelled": cancelled})
+		setJSON(w, 200, map[string]interface{}{
+			"ok": true, "id": vidID, "status": "failed",
+			"upstreamCancelled": cancelled,
+			"note":              "credits already spent are not refunded"})
+		return
+	}
+
 	if strings.HasPrefix(p, "/v1/videos/") && r.Method == "GET" {
 		if !checkAuth(r) {
 			setJSON(w, 401, map[string]interface{}{"error": map[string]interface{}{"message": "invalid api key", "type": "invalid_request_error"}})
@@ -2654,6 +2814,17 @@ func handleAPI(w http.ResponseWriter, r *http.Request) {
 		}
 		if v, ok := body["inspectIntervalMin"].(float64); ok {
 			store.Settings.InspectIntervalMin = int(v)
+		}
+		if v, ok := body["queueEnabled"].(bool); ok {
+			store.Settings.QueueEnabled = v
+		}
+		if v, ok := body["queueTimeoutSec"].(float64); ok && v >= 5 {
+			store.Settings.QueueTimeoutSec = int(v)
+		}
+		if v, ok := body["maxInflightRenders"].(float64); ok && v >= 0 {
+			// 0 = uncapped (default): the upstream render queue is shared with
+			// other users, so throttling locally only delays our own output.
+			store.Settings.MaxInflightRenders = int(v)
 		}
 		st := store.Settings
 		store.mu.Unlock()

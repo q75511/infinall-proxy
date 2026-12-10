@@ -188,6 +188,15 @@ table.doc-t td:first-child{font-family:var(--mono);font-size:12px;color:var(--ac
       <span class="sub">定期验活所有账号（续期 token + 刷余额，失效自动标记）</span>
     </div>
     <div class="row">
+      <span style="width:180px;color:var(--tx2)">请求排队</span>
+      <label class="switch"><input type="checkbox" id="st-queue"><i></i></label>
+      <span style="width:120px;color:var(--tx2);margin-left:14px">排队超时（秒）</span><input class="input" id="st-queue-t" type="number" min="5" style="width:90px">
+    </div>
+    <div class="row">
+      <span style="width:180px;color:var(--tx2)">上游并发上限</span><input class="input" id="st-inflight" type="number" min="1" style="width:90px">
+      <span class="sub">同时在途的渲染任务数，超出在本机排队（防止压垮上游队列）</span>
+    </div>
+    <div class="row">
       <span style="width:180px;color:var(--tx2)">巡检间隔（分钟）</span>
       <input class="input" id="st-inspect-min" type="number" min="1" style="width:90px">
     </div>
@@ -408,13 +417,24 @@ async function loadVideos() {
       : v.status === "completed"
       ? `<div class="thumb" style="color:var(--warn)">⏳ 转存到服务器中…（稍后刷新）</div>`
       : `<div class="thumb">${v.status === "running" ? "生成中 " + (v.progress || 0) + "%" : v.status}</div>
-         <div class="bar" style="margin:0 14px 10px"><i style="width:${v.progress || 0}%"></i></div>`;
+         <div class="bar" style="margin:0 14px 10px"><i style="width:${v.progress || 0}%"></i></div>
+         ${v.status === "running" || v.status === "timeout"
+           ? `<div style="padding:0 14px 10px"><button class="btn danger sm" onclick="cancelVideo('${v.id}')">■ 停止生成</button></div>`
+           : ""}`;
     div.innerHTML = `
       ${mediaEl}
       <div class="meta"><div class="p" title="${v.prompt}">${v.prompt}</div>
         <div style="font-size:11px;color:var(--tx2)">${v.model} · ${v.params?.durationSec || "?"}s · ${v.params?.quality || "?"} · ${v.params?.ratio || ""} · ${fmtT(v.createdAt)}</div></div>`;
     g.appendChild(div);
   }
+}
+
+async function cancelVideo(id) {
+  if (!confirm("确认停止这个生成任务？已消耗的 credits 不退还。")) return;
+  const r = await api(`/v1/videos/${id}/cancel`, { method: "POST" });
+  toast(r.ok ? (r.upstreamCancelled ? "已停止（上游任务已取消）" : "本地已标记停止（上游任务可能已结束）")
+             : "失败: " + (r.error?.message || JSON.stringify(r.error)), r.ok ? "ok" : "err");
+  loadVideos();
 }
 
 // ── 日志 ──
@@ -441,6 +461,9 @@ async function loadSettings() {
   document.getElementById("st-retention").value = d.settings.videoRetentionDays ?? 7;
   document.getElementById("st-inspect").checked = !!d.settings.inspectEnabled;
   document.getElementById("st-inspect-min").value = d.settings.inspectIntervalMin ?? 30;
+  document.getElementById("st-queue").checked = !!d.settings.queueEnabled;
+  document.getElementById("st-queue-t").value = d.settings.queueTimeoutSec ?? 120;
+  document.getElementById("st-inflight").value = d.settings.maxInflightRenders ?? 10;
 }
 async function saveSettings() {
   const r = await api("/api/settings", { method: "POST", body: JSON.stringify({
@@ -449,6 +472,9 @@ async function saveSettings() {
     videoRetentionDays: +document.getElementById("st-retention").value,
     inspectEnabled: document.getElementById("st-inspect").checked,
     inspectIntervalMin: +document.getElementById("st-inspect-min").value,
+    queueEnabled: document.getElementById("st-queue").checked,
+    queueTimeoutSec: +document.getElementById("st-queue-t").value,
+    maxInflightRenders: +document.getElementById("st-inflight").value,
   }) });
   toast(r.defaultModel ? "已保存" : "失败", r.defaultModel ? "ok" : "err");
 }
